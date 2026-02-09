@@ -11,6 +11,7 @@ env/
 
 # Terraform
 .terraform/
+.build/
 *.tfstate
 *.tfstate.*
 *.tfvars
@@ -29,6 +30,9 @@ override.tf.json
 *secret*
 *credential*
 service-account*.json
+
+# Claude Code
+.claude/
 
 # IDE
 .vscode/
