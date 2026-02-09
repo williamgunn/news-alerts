@@ -6,6 +6,7 @@ import datetime
 import json
 import os
 
+import functions_framework
 import numpy as np
 import requests
 from exa_py import Exa
@@ -56,6 +57,7 @@ def _get_exa() -> Exa:
 # Entry point
 # ---------------------------------------------------------------------------
 
+@functions_framework.cloud_event
 def main(cloud_event):
     """Triggered by Pub/Sub every 15 minutes (Cloud Functions 2nd Gen
     receives a CloudEvent)."""
@@ -74,9 +76,10 @@ def main(cloud_event):
 GDELT_QUERY = """
 SELECT COUNT(*) AS article_count
 FROM `gdelt-bq.gdeltv2.gkg_partitioned`
-WHERE _PARTITIONTIME >= TIMESTAMP('{start_date}')
-  AND _PARTITIONTIME < TIMESTAMP('{end_date}')
-  AND LOWER(V2Themes) LIKE '%{keyword_lower}%'
+WHERE _PARTITIONTIME = TIMESTAMP('{partition_date}')
+  AND DATE >= {window_start_int}
+  AND DATE < {window_end_int}
+  AND LOWER(Extras) LIKE '%{keyword_lower}%'
 """
 
 BASELINE_QUERY = """
@@ -99,12 +102,16 @@ def process_keyword(
     trigger analysis if a spike is detected."""
 
     # --- Current volume from GDELT ---
-    start_date = window_start.strftime("%Y-%m-%d %H:%M:%S")
-    end_date = window_end.strftime("%Y-%m-%d %H:%M:%S")
+    # Partition prune on today's date, then filter by the GKG DATE integer
+    # (YYYYMMDDHHMMSS) for the 15-min window
+    partition_date = window_start.strftime("%Y-%m-%d")
+    window_start_int = int(window_start.strftime("%Y%m%d%H%M%S"))
+    window_end_int = int(window_end.strftime("%Y%m%d%H%M%S"))
 
     gdelt_sql = GDELT_QUERY.format(
-        start_date=start_date,
-        end_date=end_date,
+        partition_date=partition_date,
+        window_start_int=window_start_int,
+        window_end_int=window_end_int,
         keyword_lower=keyword.lower().replace("'", "\\'"),
     )
     current_vol = 0
