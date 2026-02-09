@@ -1,0 +1,6 @@
+project_id        = "REPLACE_ME"
+region            = "us-central1"
+target_keywords   = "inflation,tariffs,federal reserve"
+z_score_threshold = 3.5
+slack_webhook_url = "REPLACE_ME"
+exa_api_key       = "REPLACE_ME"
