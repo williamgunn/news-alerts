@@ -85,9 +85,92 @@ resource "google_bigquery_table" "keyword_history" {
     },
     {
       name = "article_count"
-      type = "INT64"
+      type = "FLOAT64"
       mode = "REQUIRED"
-      description = "Mentions in GDELT this window"
+      description = "Weighted article volume for this window"
+    }
+  ])
+}
+
+resource "google_bigquery_table" "article_log" {
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "article_log"
+  deletion_protection = false
+
+  time_partitioning {
+    type  = "DAY"
+    field = "discovered_at"
+  }
+
+  schema = jsonencode([
+    {
+      name        = "discovered_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When our system found this article"
+    },
+    {
+      name        = "keyword"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "The keyword that matched"
+    },
+    {
+      name        = "published_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "Article publish time from GDELT DATE field"
+    },
+    {
+      name        = "title"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Page title from GDELT Extras"
+    },
+    {
+      name        = "url"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Article URL"
+    },
+    {
+      name        = "source"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "How the article was found: gdelt or exa"
+    },
+    {
+      name        = "exa_text"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Full article text fetched via Exa"
+    }
+  ])
+}
+
+resource "google_bigquery_table" "tranco_top1m" {
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "tranco_top1m"
+  deletion_protection = false
+
+  # Data loaded externally via: bq load --replace ... tranco_top1m /path/to/top-1m.csv
+  # Ignore schema drift caused by bq load --replace (changes mode to NULLABLE)
+  lifecycle {
+    ignore_changes = [schema]
+  }
+
+  schema = jsonencode([
+    {
+      name        = "rank"
+      type        = "INT64"
+      mode        = "REQUIRED"
+      description = "Tranco popularity rank (1 = most popular)"
+    },
+    {
+      name        = "domain"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Domain name (e.g. google.com)"
     }
   ])
 }
