@@ -5,6 +5,7 @@ alerts via Slack."""
 import datetime
 import json
 import os
+from urllib.parse import urlparse
 
 import functions_framework
 import numpy as np
@@ -148,13 +149,10 @@ def process_keyword(
     trigger analysis if a spike is detected."""
 
     # --- Current volume from GDELT ---
-    # Partition prune on today's date, then filter by the GKG DATE integer
-    # (YYYYMMDDHHMMSS) for the 15-min window
     partition_date = window_start.strftime("%Y-%m-%d")
     window_start_int = int(window_start.strftime("%Y%m%d%H%M%S"))
     window_end_int = int(window_end.strftime("%Y%m%d%H%M%S"))
 
-    # Build domain blocklist filter
     if BLOCKED_DOMAINS:
         conditions = " AND ".join(
             f"DocumentIdentifier NOT LIKE '%{d}%'" for d in BLOCKED_DOMAINS
@@ -170,29 +168,38 @@ def process_keyword(
         keyword_lower=keyword.lower().replace("'", "\\'"),
         domain_filter=domain_filter,
     )
-    articles = []
+    all_articles = []
     for row in bq_client.query(gdelt_sql).result():
-        # Parse GDELT DATE integer (YYYYMMDDHHMMSS) to timestamp
         date_str = str(row.DATE)
         published_at = datetime.datetime.strptime(date_str, "%Y%m%d%H%M%S").replace(
             tzinfo=datetime.timezone.utc
         )
-        articles.append({
+        all_articles.append({
             "published_at": published_at.isoformat(),
             "title": row.title,
             "url": row.url,
         })
-    raw_count = len(articles)
+    
+    if not all_articles:
+        _save_to_baseline(keyword, window_start, 0.0)
+        return
 
-    # Fetch full text via Exa for new articles, then log
-    if articles:
+    # --- Rank Lookup & Tier 1 Filtering ---
+    # We only process/log Tier 1 sources (top 1k) to keep Exa costs under control.
+    articles_with_ranks = _get_article_ranks(all_articles)
+    tier1_articles = [a for a in articles_with_ranks if a.get("rank") is not None and a["rank"] <= 1000]
+    
+    print(f"[{keyword}] GDELT found {len(all_articles)} total, {len(tier1_articles)} are Tier 1")
+
+    # Fetch full text via Exa for new Tier 1 articles, then log
+    if tier1_articles:
         existing_urls = _get_existing_urls(keyword)
-        new_articles = [a for a in articles if a["url"] not in existing_urls]
+        new_articles = [a for a in tier1_articles if a["url"] not in existing_urls]
         exa_texts = _fetch_exa_texts(new_articles) if new_articles else {}
-        _save_articles(keyword, articles, source="gdelt", exa_texts=exa_texts)
+        _save_articles(keyword, tier1_articles, source="gdelt", exa_texts=exa_texts)
 
-    # --- Weighted volume ---
-    weighted_vol = _compute_weighted_volume(articles)
+    # --- Weighted volume (using only Tier 1) ---
+    weighted_vol = sum(_rank_to_weight(a.get("rank")) for a in tier1_articles)
 
     # --- Historical baseline ---
     baseline_sql = BASELINE_QUERY.format(
@@ -208,44 +215,27 @@ def process_keyword(
         mean_count = row.mean_count or 0.0
         stddev_count = row.stddev_count or 0.0
 
-    # --- Z-score (using weighted volume) ---
+    # --- Z-score ---
     if stddev_count > 0:
         z_score = (weighted_vol - mean_count) / stddev_count
     else:
         z_score = 0.0 if weighted_vol <= mean_count else float("inf")
 
     print(
-        f"[{keyword}] raw={raw_count} weighted={weighted_vol:.1f} "
-        f"mean={mean_count:.1f} std={stddev_count:.1f} z={z_score:.2f}"
+        f"[{keyword}] weighted={weighted_vol:.1f} mean={mean_count:.1f} std={stddev_count:.1f} z={z_score:.2f}"
     )
 
     # --- Decision ---
-    # TODO: Re-enable alerting once baseline is established (~7 days)
     if z_score > THRESHOLD and weighted_vol > MIN_VOLUME:
         print(f">>> SPIKE DETECTED for '{keyword}' (alerting disabled) <<<")
-        # analyze_and_alert(keyword, articles, weighted_vol, z_score)
+        # analyze_and_alert(keyword, tier1_articles, weighted_vol, z_score)
 
     # --- Save weighted count to baseline table ---
     _save_to_baseline(keyword, window_start, weighted_vol)
 
 
-def _rank_to_weight(rank: int | None) -> float:
-    """Convert a Tranco rank to a weight. Lower rank = higher weight."""
-    if rank is None:
-        return WEIGHT_UNKNOWN
-    for threshold, weight in WEIGHT_TIERS:
-        if rank <= threshold:
-            return weight
-    return WEIGHT_UNKNOWN
-
-
-def _compute_weighted_volume(articles: list[dict]) -> float:
-    """Look up Tranco ranks for article domains and return weighted volume."""
-    if not articles:
-        return 0.0
-
-    # Extract unique domains (strip www. to match Tranco format)
-    from urllib.parse import urlparse
+def _get_article_ranks(articles: list[dict]) -> list[dict]:
+    """Look up Tranco ranks for article domains and attach them to article objects."""
     domain_map = {}  # cleaned_domain -> [article_indices]
     for i, a in enumerate(articles):
         try:
@@ -257,17 +247,14 @@ def _compute_weighted_volume(articles: list[dict]) -> float:
 
     domains = list(domain_map.keys())
     if not domains:
-        return len(articles) * WEIGHT_UNKNOWN
+        return articles
 
-    # Build lookup set: include both exact domain and parent domain
-    # e.g. "finance.yahoo.com" -> also try "yahoo.com"
     all_candidates = set(domains)
     for d in domains:
         parts = d.split(".")
         if len(parts) > 2:
             all_candidates.add(".".join(parts[-2:]))
 
-    # Batch-lookup ranks from Tranco table
     sql = DOMAIN_RANKS_QUERY.format(
         project=PROJECT_ID, dataset=DATASET_ID, table=TRANCO_TABLE
     )
@@ -280,18 +267,27 @@ def _compute_weighted_volume(articles: list[dict]) -> float:
     for row in bq_client.query(sql, job_config=job_config).result():
         rank_lookup[row.domain] = row.rank
 
-    # Compute weighted sum — try exact domain first, then parent
-    total = 0.0
+    # Attach ranks to articles
     for domain, indices in domain_map.items():
         rank = rank_lookup.get(domain)
         if rank is None:
             parts = domain.split(".")
             if len(parts) > 2:
                 rank = rank_lookup.get(".".join(parts[-2:]))
-        weight = _rank_to_weight(rank)
-        total += weight * len(indices)
+        for idx in indices:
+            articles[idx]["rank"] = rank
+    
+    return articles
 
-    return total
+
+def _rank_to_weight(rank: int | None) -> float:
+    """Convert a Tranco rank to a weight. Lower rank = higher weight."""
+    if rank is None:
+        return WEIGHT_UNKNOWN
+    for threshold, weight in WEIGHT_TIERS:
+        if rank <= threshold:
+            return weight
+    return WEIGHT_UNKNOWN
 
 
 def _save_to_baseline(
@@ -325,8 +321,7 @@ def _get_existing_urls(keyword: str) -> set[str]:
 
 
 def _fetch_exa_texts(articles: list[dict]) -> dict[str, str]:
-    """Fetch full article text from Exa for the given articles.
-    Returns a dict mapping URL -> text."""
+    """Fetch full article text from Exa for the given articles."""
     urls = [a["url"] for a in articles]
     if not urls:
         return {}
@@ -346,19 +341,16 @@ def _save_articles(
     source: str = "gdelt",
     exa_texts: dict | None = None,
 ):
-    """Insert articles into the article_log table, deduplicating by URL.
-    exa_texts is an optional dict mapping URL -> full text."""
+    """Insert articles into the article_log table."""
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     table_ref = f"{PROJECT_ID}.{DATASET_ID}.{ARTICLE_LOG_TABLE}"
     exa_texts = exa_texts or {}
 
-    # Deduplicate within the batch
     seen = {}
     for a in articles:
         if a["url"] not in seen:
             seen[a["url"]] = a
 
-    # Deduplicate against articles already in the log
     existing_urls = _get_existing_urls(keyword)
     unique = [a for a in seen.values() if a["url"] not in existing_urls]
 
@@ -393,8 +385,7 @@ def _save_articles(
 def analyze_and_alert(
     keyword: str, articles: list[dict], volume: float, z_score: float
 ):
-    """Fetch full text for the GDELT articles that caused the spike via Exa,
-    summarize with Gemini, and send a Slack alert."""
+    """Fetch full text, summarize with Gemini, and send a Slack alert."""
     urls = [a["url"] for a in articles]
     print(f"Fetching full text via Exa for {len(urls)} GDELT articles")
 
@@ -408,7 +399,6 @@ def analyze_and_alert(
         print(f"Exa API error: {exc}")
         return
 
-    # Log full text back to article_log
     exa_texts = {r.url: r.text for r in results if r.text}
     _save_articles(keyword, articles, source="exa", exa_texts=exa_texts)
 

@@ -70,7 +70,11 @@ WITH gdelt_raw AS (
   WHERE _PARTITIONTIME = TIMESTAMP('{partition_date}')
     AND DATE >= {window_start_int}
     AND DATE < {window_end_int}
-    AND LOWER(Extras) LIKE '%{keyword_lower}%'
+    AND (
+      REGEXP_CONTAINS(LOWER(Extras), r'{keyword_regex}')
+      OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'{keyword_regex}')
+      OR REGEXP_CONTAINS(V2Themes, r'{theme_regex}')
+    )
     {domain_filter}
 ),
 with_rank AS (
@@ -212,12 +216,29 @@ def fetch_daily_data(
     else:
         domain_filter = ""
 
+    # Keyword expansion
+    keyword_lower = keyword.lower()
+    if keyword_lower == "artificial intelligence":
+        # Broaden search for AI synonyms, topical areas, and core labs
+        # Removed: siri, google deepmind, meta ai
+        # Added: llm, large language model, generative ai, frontier model, ai safety, ai risk, ai policy
+        keyword_regex = r"\b(artificial intelligence|ai|genai|agi|openai|anthropic|deepmind|mistral|chatgpt|gpt-4|gpt-5|gemini|claude|llama|copilot|llm|large language model|generative ai|frontier model|ai safety|ai risk|ai policy)\b"
+        theme_regex = r"(COMPUTER_ARTIFICIAL_INTELLIGENCE|TECH_ARTIFICIAL_INTELLIGENCE)"
+    else:
+        # Default behavior: exact word match (safe regex)
+        import re
+        safe_kw = re.escape(keyword_lower)
+        keyword_regex = f"\b{safe_kw}\b"
+        # For custom keywords, themes are harder to guess, so we match V2Themes loosely
+        theme_regex = safe_kw.upper().replace(" ", "_")
+
     # GDELT query with Tranco filter
     gdelt_sql = GDELT_DAILY_QUERY.format(
         partition_date=partition_date,
         window_start_int=window_start_int,
         window_end_int=window_end_int,
-        keyword_lower=keyword.lower().replace("'", "\\'"),
+        keyword_regex=keyword_regex,
+        theme_regex=theme_regex,
         domain_filter=domain_filter,
         project=PROJECT_ID,
         dataset=DATASET_ID,
