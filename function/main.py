@@ -24,7 +24,7 @@ DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 TABLE_ID = os.environ.get("HISTORY_TABLE_ID", "keyword_history_15min")
 KEYWORDS = [k.strip() for k in os.environ.get("TARGET_KEYWORDS", "").split(",") if k.strip()]
 THRESHOLD = float(os.environ.get("Z_SCORE_THRESHOLD", "3.5"))
-MIN_VOLUME = 4  # minimum article count to consider a spike real
+MIN_VOLUME = 15  # minimum article count to consider a spike real
 DETECTION_WINDOW_MINUTES = 120  # look back 2 hours for spike detection
 
 # Domains that produce stock-picking / finance-spam noise
@@ -227,14 +227,61 @@ def process_keyword(
 
     # --- Decision ---
     if z_score > THRESHOLD and weighted_vol > MIN_VOLUME:
-        print(f">>> SPIKE DETECTED for '{keyword}' (alerting disabled) <<<")
-        # analyze_and_alert(keyword, tier1_articles, weighted_vol, z_score)
+        print(f">>> SPIKE DETECTED for '{keyword}' <<<")
+        # Reuse exa_texts if we have them, otherwise fetch
+        if not exa_texts and tier1_articles:
+             print(f"Fetching full text for analysis...")
+             exa_texts = _fetch_exa_texts(tier1_articles)
+        
+        summary = analyze_spike(keyword, tier1_articles, exa_texts)
+        if summary:
+            send_alert(keyword, weighted_vol, z_score, summary, tier1_articles)
 
     # --- Save weighted count to baseline table ---
     _save_to_baseline(keyword, window_start, weighted_vol)
 
 
-def _get_article_ranks(articles: list[dict]) -> list[dict]:
+def analyze_spike(
+    keyword: str, articles: list[dict], exa_texts: dict
+) -> str | None:
+    """Summarize the spike using Gemini and the provided full text."""
+    # Filter for articles that actually have text
+    valid_articles = [a for a in articles if exa_texts.get(a["url"])]
+    if not valid_articles:
+        print("No full text available for analysis.")
+        return None
+
+    # Prepare results list for Gemini (mocking Exa Result object structure if needed,
+    # or just passing dicts)
+    # The existing generate_summary_with_gemini expects objects with .text and .titleattributes
+    # Let's adapt it to use the dicts we have.
+    
+    class Article:
+        def __init__(self, title, url, text):
+            self.title = title
+            self.url = url
+            self.text = text
+
+    results_objects = [
+        Article(a["title"], a["url"], exa_texts[a["url"]]) 
+        for a in valid_articles
+    ]
+    
+    return generate_summary_with_gemini(keyword, results_objects)
+
+
+def send_alert(
+    keyword: str,
+    volume: float,
+    z_score: float,
+    summary: str,
+    articles: list[dict],
+):
+    """Post a formatted alert to Slack."""
+    # Limit sources in alert to top 5
+    top_sources = articles[:5]
+    sources_data = [{"title": a["title"], "url": a["url"]} for a in top_sources]
+    send_slack_alert(keyword, int(volume), z_score, summary, sources_data)
     """Look up Tranco ranks for article domains and attach them to article objects."""
     domain_map = {}  # cleaned_domain -> [article_indices]
     for i, a in enumerate(articles):
@@ -382,29 +429,43 @@ def _save_articles(
 # ---------------------------------------------------------------------------
 
 
-def analyze_and_alert(
-    keyword: str, articles: list[dict], volume: float, z_score: float
+def analyze_spike(
+    keyword: str, articles: list[dict], exa_texts: dict
+) -> str | None:
+    """Summarize the spike using Gemini and the provided full text."""
+    # Filter for articles that actually have text
+    valid_articles = [a for a in articles if exa_texts.get(a["url"])]
+    if not valid_articles:
+        print("No full text available for analysis.")
+        return None
+
+    # Helper class to mimic Exa result object structure for existing gemini function
+    class Article:
+        def __init__(self, title, url, text):
+            self.title = title
+            self.url = url
+            self.text = text
+
+    results_objects = [
+        Article(a["title"], a["url"], exa_texts[a["url"]]) 
+        for a in valid_articles
+    ]
+    
+    return generate_summary_with_gemini(keyword, results_objects)
+
+
+def send_alert(
+    keyword: str,
+    volume: float,
+    z_score: float,
+    summary: str,
+    articles: list[dict],
 ):
-    """Fetch full text, summarize with Gemini, and send a Slack alert."""
-    urls = [a["url"] for a in articles]
-    print(f"Fetching full text via Exa for {len(urls)} GDELT articles")
-
-    try:
-        contents_response = _get_exa().get_contents(urls, text=True)
-        results = contents_response.results
-        if not results:
-            print("Exa returned no content for the provided URLs.")
-            return
-    except Exception as exc:
-        print(f"Exa API error: {exc}")
-        return
-
-    exa_texts = {r.url: r.text for r in results if r.text}
-    _save_articles(keyword, articles, source="exa", exa_texts=exa_texts)
-
-    summary = generate_summary_with_gemini(keyword, results)
-    sources = [{"title": r.title, "url": r.url} for r in results]
-    send_slack_alert(keyword, volume, z_score, summary, sources)
+    """Post a formatted alert to Slack."""
+    # Limit sources in alert to top 5
+    top_sources = articles[:5]
+    sources_data = [{"title": a["title"], "url": a["url"]} for a in top_sources]
+    send_slack_alert(keyword, int(volume), z_score, summary, sources_data)
 
 
 # ---------------------------------------------------------------------------
