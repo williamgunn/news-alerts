@@ -2,8 +2,8 @@ import os
 import html
 from google.cloud import bigquery
 import pandas as pd
-import vertexai
-from vertexai.generative_models import GenerativeModel
+from google import genai
+from google.genai import types
 
 # --- Configuration ---
 PROJECT_ID = "news-alerts-486922"
@@ -118,7 +118,7 @@ def calculate_sentiment_gap(df, baseline_entity=None):
     df['sentiment_gap'] = df['avg_tone'] - base_score
     return df
 
-def translate_title_if_needed(model, title):
+def translate_title_if_needed(client: genai.Client, title: str):
     """
     Uses Gemini to translate a title to English if it appears to be non-English.
     Simple heuristic: if > 20% of chars are non-ASCII, translate.
@@ -136,14 +136,15 @@ def translate_title_if_needed(model, title):
         return decoded_title
         
     try:
-        response = model.generate_content(
-            f"Translate the following news headline to English. Return ONLY the translation, nothing else.\n\nHeadline: {decoded_title}"
+        response = client.models.generate_content(
+            model="gemini-2.5-pro",
+            contents=f"Translate the following news headline to English. Return ONLY the translation, nothing else.\n\nHeadline: {decoded_title}"
         )
         return response.text.strip()
     except:
         return decoded_title
 
-def generate_battle_narrative(model, df, days=1):
+def generate_battle_narrative(client: genai.Client, df, days=1):
     """
     Uses Gemini to narrate the "battle" based on the metrics.
     """
@@ -167,5 +168,8 @@ def generate_battle_narrative(model, df, days=1):
     4. Use business-casual, analyst tone.
     """
     
-    response = model.generate_content(prompt)
+    response = client.models.generate_content(
+        model="gemini-2.5-pro",
+        contents=prompt
+    )
     return response.text.strip()

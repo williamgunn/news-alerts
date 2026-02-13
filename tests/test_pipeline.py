@@ -10,8 +10,8 @@ import sys
 from datetime import datetime, timedelta, timezone
 
 from exa_py import Exa
-import vertexai
-from vertexai.generative_models import GenerativeModel, SafetySetting
+from google import genai
+from google.genai import types
 
 KEYWORD = "artificial intelligence"
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
@@ -23,7 +23,7 @@ if not PROJECT_ID or not EXA_API_KEY:
     sys.exit(1)
 
 exa = Exa(EXA_API_KEY)
-vertexai.init(project=PROJECT_ID, location=REGION)
+client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
 MODELS = ["gemini-2.5-pro", "gemini-2.5-flash"]
 
 SYSTEM_INSTRUCTION = """You are an expert senior news editor. A specific keyword \
@@ -59,8 +59,6 @@ def search_exa(start_iso: str, end_iso: str):
 
 def summarize_with_gemini(model_name, results):
     """Send article texts to a Gemini model for summarization."""
-    model = GenerativeModel(model_name)
-
     context_block = ""
     for i, res in enumerate(results):
         text = (res.text[:3000] + "...") if res.text else "No text available"
@@ -78,9 +76,13 @@ def summarize_with_gemini(model_name, results):
     )
 
     try:
-        response = model.generate_content(
-            [SYSTEM_INSTRUCTION, user_prompt],
-            generation_config={"max_output_tokens": 1024, "temperature": 0.2},
+        response = client.models.generate_content(
+            model=model_name,
+            contents=[SYSTEM_INSTRUCTION, user_prompt],
+            config=types.GenerateContentConfig(
+                max_output_tokens=1024,
+                temperature=0.2,
+            ),
         )
         return response.text.strip()
     except Exception as exc:

@@ -20,9 +20,10 @@ import sys
 from collections import Counter
 from urllib.parse import urlparse
 
-from google.cloud import bigquery
-import vertexai
-from vertexai.generative_models import GenerativeModel
+from exa_py import Exa
+from google.cloud import bigquery, secretmanager
+from google import genai
+from google.genai import types
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -127,6 +128,105 @@ Guidelines:
 7. IGNORE all stock-picking, investment advice, and "best stocks to buy" articles \
 entirely — they are noise, not news. Focus on actual events, announcements, \
 policy changes, and technological developments."""
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def get_secret(secret_id: str) -> str:
+    """Fetch the latest version of a secret from Secret Manager."""
+    client = secretmanager.SecretManagerServiceClient()
+    name = f"projects/{PROJECT_ID}/secrets/{secret_id}/versions/latest"
+    response = client.access_secret_version(request={"name": name})
+    return response.payload.data.decode("UTF-8")
+
+
+def backfill_tier1_texts(
+    articles: list[dict],
+    exa_texts: dict,
+    bq_client: bigquery.Client,
+    keyword: str,
+) -> None:
+    """
+    Identify Tier 1 articles (rank <= 1000) missing full text,
+    fetch them from Exa, and persist to BigQuery.
+    Updates exa_texts in-place.
+    """
+    # Identify missing Tier 1 articles
+    missing_urls = []
+    for a in articles:
+        if (
+            a.get("tranco_rank") is not None
+            and a["tranco_rank"] <= 1000
+            and a["url"] not in exa_texts
+        ):
+            missing_urls.append(a["url"])
+
+    if not missing_urls:
+        return
+
+    print(f"  Backfilling text for {len(missing_urls)} Tier 1 articles...", file=sys.stderr)
+
+    # Fetch from Exa
+    try:
+        exa_api_key = get_secret("exa_api_key")
+        exa = Exa(exa_api_key)
+        # Exa batch limit is often 100, chunk if necessary
+        chunk_size = 50 
+        new_texts = {}
+        
+        for i in range(0, len(missing_urls), chunk_size):
+            chunk = missing_urls[i : i + chunk_size]
+            try:
+                response = exa.get_contents(chunk, text=True)
+                for res in response.results:
+                    if res.text:
+                        new_texts[res.url] = res.text
+            except Exception as e:
+                print(f"    Exa batch error: {e}", file=sys.stderr)
+
+    except Exception as e:
+        print(f"  Failed to init Exa or fetch texts: {e}", file=sys.stderr)
+        return
+
+    if not new_texts:
+        return
+
+    # Update in-memory dict
+    exa_texts.update(new_texts)
+
+    # Persist to BigQuery (article_log)
+    table_ref = f"{PROJECT_ID}.{DATASET_ID}.article_log"
+    rows_to_insert = []
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    # We need to find the original article metadata for the log
+    article_map = {a["url"]: a for a in articles}
+
+    for url, text in new_texts.items():
+        meta = article_map.get(url)
+        if not meta:
+            continue
+            
+        # Convert GDELT date integer (YYYYMMDDHHMMSS) to ISO format
+        # or just use current time as discovered_at
+        rows_to_insert.append({
+            "discovered_at": now_iso,
+            "keyword": keyword,
+            "published_at": now_iso, # Approximation if not parsing GDELT date perfectly
+            "title": meta["title"],
+            "url": url,
+            "source": "backfill_daily_report",
+            "exa_text": text,
+        })
+
+    if rows_to_insert:
+        errors = bq_client.insert_rows_json(table_ref, rows_to_insert)
+        if errors:
+            print(f"  BQ Insert Errors: {errors}", file=sys.stderr)
+        else:
+            print(f"  Persisted {len(rows_to_insert)} articles to BigQuery.", file=sys.stderr)
+
 
 # ---------------------------------------------------------------------------
 # V2 field parsers
@@ -344,7 +444,7 @@ def aggregate_data(articles: list[dict]) -> dict:
 
 
 def generate_daily_narrative(
-    gemini_model: GenerativeModel,
+    client: genai.Client,
     keyword: str,
     aggregates: dict,
     exa_texts: dict,
@@ -390,9 +490,13 @@ def generate_daily_narrative(
     context += "\nWrite a 3-5 sentence narrative summary of today's AI news based ONLY on the provided texts."
 
     try:
-        response = gemini_model.generate_content(
-            [DAILY_REPORT_SYSTEM, context],
-            generation_config={"max_output_tokens": 2048, "temperature": 0.3},
+        response = client.models.generate_content(
+            model="gemini-2.5-pro",
+            contents=[DAILY_REPORT_SYSTEM, context],
+            config=types.GenerateContentConfig(
+                max_output_tokens=2048,
+                temperature=0.3,
+            ),
         )
         return response.text.strip()
     except Exception as exc:
@@ -557,10 +661,9 @@ def main():
 
     # Init clients
     bq_client = bigquery.Client(project=PROJECT_ID)
-    gemini_model = None
+    gemini_client = None
     if not args.skip_gemini:
-        vertexai.init(project=PROJECT_ID, location=REGION)
-        gemini_model = GenerativeModel("gemini-2.5-pro")
+        gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
 
     full_report = ""
     for keyword in keywords:
@@ -583,6 +686,9 @@ def main():
             file=sys.stderr,
         )
 
+        # Backfill missing Tier 1 texts
+        backfill_tier1_texts(articles, exa_texts, bq_client, keyword)
+
         aggregates = aggregate_data(articles)
 
         if args.skip_gemini:
@@ -590,7 +696,7 @@ def main():
         else:
             print("  Generating Gemini narrative...", file=sys.stderr)
             narrative = generate_daily_narrative(
-                gemini_model, keyword, aggregates, exa_texts, articles
+                gemini_client, keyword, aggregates, exa_texts, articles
             )
 
         report = format_report(

@@ -2,8 +2,7 @@
 import os
 import argparse
 from google.cloud import bigquery
-import vertexai
-from vertexai.generative_models import GenerativeModel
+from google import genai
 import news_analytics
 
 # --- Configuration ---
@@ -38,8 +37,7 @@ def main():
 
     # Init Clients
     bq_client = bigquery.Client(project=PROJECT_ID)
-    vertexai.init(project=PROJECT_ID, location=REGION)
-    model = GenerativeModel("gemini-2.5-pro")
+    client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
 
     # 1. Get Metrics
     print("Fetching metrics from GDELT...")
@@ -63,7 +61,7 @@ def main():
     # 4. Generate Narrative
     print("\n--- ANALYST BRIEFING ---")
     try:
-        narrative = news_analytics.generate_battle_narrative(model, df, days=args.days)
+        narrative = news_analytics.generate_battle_narrative(client, df, days=args.days)
         print(narrative)
     except Exception as e:
         print(f"Error generating narrative: {e}")
@@ -78,7 +76,7 @@ def main():
             # Handle missing titles
             raw_title = art.get('title') or "No Title"
             # Translate if needed
-            title = news_analytics.translate_title_if_needed(model, raw_title)
+            title = news_analytics.translate_title_if_needed(client, raw_title)
             
             url = art.get('url') or ""
             tone = art.get('tone') or 0.0

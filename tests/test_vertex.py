@@ -10,8 +10,8 @@ Usage:
 import os
 import sys
 
-import vertexai
-from vertexai.generative_models import GenerativeModel
+from google import genai
+from google.genai import types
 
 
 def main():
@@ -22,8 +22,7 @@ def main():
         print("Set the GCP_PROJECT_ID environment variable first.")
         sys.exit(1)
 
-    vertexai.init(project=project_id, location=region)
-    model = GenerativeModel("gemini-1.5-pro")
+    client = genai.Client(vertexai=True, project=project_id, location=region)
 
     prompt = (
         "You are a news editor. Given these headlines:\n"
@@ -35,9 +34,13 @@ def main():
     )
 
     print("Sending prompt to Gemini 1.5 Pro...")
-    response = model.generate_content(
-        prompt,
-        generation_config={"max_output_tokens": 150, "temperature": 0.2},
+    response = client.models.generate_content(
+        model="gemini-1.5-pro",
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            max_output_tokens=150,
+            temperature=0.2,
+        ),
     )
 
     print(f"\nResponse:\n{response.text.strip()}")

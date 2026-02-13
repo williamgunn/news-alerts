@@ -12,8 +12,8 @@ import numpy as np
 import requests
 from exa_py import Exa
 from google.cloud import bigquery, secretmanager
-import vertexai
-from vertexai.generative_models import GenerativeModel, SafetySetting
+from google import genai
+from google.genai import types
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -50,8 +50,14 @@ BLOCKED_DOMAINS = [
 bq_client = bigquery.Client(project=PROJECT_ID)
 secrets_client = secretmanager.SecretManagerServiceClient()
 
-vertexai.init(project=PROJECT_ID, location=REGION)
-gemini_model = GenerativeModel("gemini-2.5-pro")
+# Lazy-init Gemini client
+_gemini_client = None
+
+def _get_gemini_client():
+    global _gemini_client
+    if _gemini_client is None:
+        _gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
+    return _gemini_client
 
 
 def _get_secret(secret_id: str) -> str:
@@ -511,20 +517,25 @@ def generate_summary_with_gemini(keyword: str, results_list) -> str:
 
     try:
         safety_settings = [
-            SafetySetting(
-                category=SafetySetting.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
-                threshold=SafetySetting.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+            types.SafetySetting(
+                category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+                threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
             ),
-            SafetySetting(
-                category=SafetySetting.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-                threshold=SafetySetting.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
+            types.SafetySetting(
+                category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+                threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
             ),
         ]
 
-        response = gemini_model.generate_content(
-            [SYSTEM_INSTRUCTION, user_prompt],
-            generation_config={"max_output_tokens": 1024, "temperature": 0.2},
-            safety_settings=safety_settings,
+        client = _get_gemini_client()
+        response = client.models.generate_content(
+            model="gemini-2.5-pro",
+            contents=[SYSTEM_INSTRUCTION, user_prompt],
+            config=types.GenerateContentConfig(
+                max_output_tokens=1024, 
+                temperature=0.2,
+                safety_settings=safety_settings,
+            ),
         )
         return response.text.strip()
     except Exception as exc:
