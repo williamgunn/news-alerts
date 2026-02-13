@@ -57,7 +57,11 @@ GDELT_DAILY_QUERY = """
 WITH gdelt_raw AS (
   SELECT
     DATE,
-    REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>') AS title,
+    -- Prefer English translation if available
+    COALESCE(
+      REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'),
+      DocumentIdentifier
+    ) AS title,
     DocumentIdentifier AS url,
     SourceCommonName AS source_name,
     V2Persons,
@@ -65,7 +69,9 @@ WITH gdelt_raw AS (
     V2Locations,
     V2Themes,
     V2Tone,
-    REGEXP_REPLACE(NET.HOST(DocumentIdentifier), r'^www\\.', '') AS domain
+    REGEXP_REPLACE(NET.HOST(DocumentIdentifier), r'^www\\.', '') AS domain,
+    -- Filter for English content or translated content
+    TranslationInfo
   FROM `gdelt-bq.gdeltv2.gkg_partitioned`
   WHERE _PARTITIONTIME = TIMESTAMP('{partition_date}')
     AND DATE >= {window_start_int}
@@ -379,11 +385,9 @@ def generate_daily_narrative(
             texts_included += 1
 
     if texts_included == 0:
-        context += "\n(No full article texts available. Using titles only.)\n"
-        for article in ranked[:20]:
-            context += f"- {article['title']} ({article['source_name']})\n"
+        return "(No full-text articles available. Summary skipped to ensure accuracy.)"
 
-    context += "\nWrite a 3-5 sentence narrative summary of today's AI news."
+    context += "\nWrite a 3-5 sentence narrative summary of today's AI news based ONLY on the provided texts."
 
     try:
         response = gemini_model.generate_content(

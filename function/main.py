@@ -94,8 +94,12 @@ def main(cloud_event):
 GDELT_QUERY = """
 SELECT
   DATE,
-  REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>') AS title,
-  DocumentIdentifier AS url
+  COALESCE(
+    REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'),
+    DocumentIdentifier
+  ) AS title,
+  DocumentIdentifier AS url,
+  TranslationInfo
 FROM `gdelt-bq.gdeltv2.gkg_partitioned`
 WHERE _PARTITIONTIME = TIMESTAMP('{partition_date}')
   AND DATE >= {window_start_int}
