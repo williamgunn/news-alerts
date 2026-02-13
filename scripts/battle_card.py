@@ -55,7 +55,7 @@ def main():
     # 3. Display Data Table
     print("\n--- BATTLE CARD STATS ---")
     # Display main metrics
-    summary_cols = ['entity', 'article_count', 'share_of_voice', 'avg_tone', 'sentiment_gap', 'top_theme']
+    summary_cols = ['entity', 'article_count', 'tier1_count', 'share_of_voice', 'avg_tone', 'sentiment_gap', 'top_theme']
     print(df[summary_cols].to_markdown(index=False, floatfmt=".2f"))
 
     # 4. Generate Narrative
@@ -80,7 +80,8 @@ def main():
             
             url = art.get('url') or ""
             tone = art.get('tone') or 0.0
-            print(f"- {title} (Tone: {tone:.1f})")
+            source_count = row.get('top_story_source_count') or 0
+            print(f"- {title} (Tone: {tone:.1f}, Sources: {source_count})")
             print(f"  {url}")
         else:
             print("No articles found.")

@@ -18,7 +18,12 @@ import datetime
 import html
 import sys
 from collections import Counter
+from pathlib import Path
 from urllib.parse import urlparse
+
+# Allow importing shared config from project root
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from blocked_domains import BLOCKED_DOMAINS, build_domain_filter_sql
 
 from exa_py import Exa
 from google.cloud import bigquery, secretmanager
@@ -32,23 +37,7 @@ PROJECT_ID = "news-alerts-486922"
 REGION = "us-central1"
 DATASET_ID = "news_alerts"
 
-# Domains that produce stock-picking / finance-spam noise
-BLOCKED_DOMAINS = [
-    "fool.com",
-    "finance.yahoo.com",
-    "tickerreport.com",
-    "themarketsdaily.com",
-    "dailypolitical.com",
-    "finanznachrichten.de",
-    "investorplace.com",
-    "insidermonkey.com",
-    "247wallst.com",
-    "stocknews.com",
-    "marketbeat.com",
-    "zacks.com",
-    "gurufocus.com",
-    "aol.com",
-]
+# BLOCKED_DOMAINS imported from blocked_domains.py
 
 # ---------------------------------------------------------------------------
 # SQL Templates
@@ -314,13 +303,7 @@ def fetch_daily_data(
     window_end_int = int(day_end.strftime("%Y%m%d%H%M%S"))
 
     # Build blocked domain filter
-    if BLOCKED_DOMAINS:
-        conditions = " AND ".join(
-            f"DocumentIdentifier NOT LIKE '%{d}%'" for d in BLOCKED_DOMAINS
-        )
-        domain_filter = f"AND {conditions}"
-    else:
-        domain_filter = ""
+    domain_filter = build_domain_filter_sql()
 
     # Keyword expansion
     keyword_lower = keyword.lower()

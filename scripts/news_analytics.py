@@ -1,9 +1,16 @@
 import os
 import html
+import sys
+from pathlib import Path
+
 from google.cloud import bigquery
 import pandas as pd
 from google import genai
 from google.genai import types
+
+# Allow importing shared config from project root
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from blocked_domains import build_domain_filter_sql
 
 # --- Configuration ---
 PROJECT_ID = "news-alerts-486922"
@@ -16,8 +23,8 @@ def get_entity_metrics(bq_client, entity_config, days=1):
     """
     entity_conditions = []
     
-    # Context terms to validate ambiguous matches
-    context_regex = r"(artificial intelligence|ai|machine learning|llm|generative ai|neural network|algorithm|chatbot|tech|software|model|tool|app)"
+    # Context terms to validate ambiguous matches (strict — avoid celebrity/finance noise)
+    context_regex = r"(artificial intelligence|machine learning|deep learning|llm|generative ai|neural network|chatbot|openai|anthropic|google deepmind|large language model)"
     
     for display_name, terms in entity_config.items():
         term_conditions = []
@@ -39,10 +46,11 @@ def get_entity_metrics(bq_client, entity_config, days=1):
 
     # Join conditions into a single array-like selection to unnest later
     cases_sql = ", ".join(entity_conditions)
-    
+    domain_filter = build_domain_filter_sql()
+
     query = f"""
     WITH raw_data AS (
-        SELECT 
+        SELECT
             DATE,
             V2Tone,
             V2Themes,
@@ -52,35 +60,107 @@ def get_entity_metrics(bq_client, entity_config, days=1):
             [{cases_sql}] as matched_entities
         FROM `gdelt-bq.gdeltv2.gkg_partitioned`
         WHERE _PARTITIONTIME >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {days} DAY)
+          {domain_filter}
     ),
     exploded AS (
-        SELECT 
+        SELECT
             entity,
             V2Tone,
             V2Themes,
             Extras,
-            DocumentIdentifier
+            DocumentIdentifier,
+            REGEXP_REPLACE(NET.HOST(DocumentIdentifier), r'^www\\.', '') as domain
         FROM raw_data, UNNEST(matched_entities) as entity
         WHERE entity IS NOT NULL
+    ),
+    with_ranks AS (
+        SELECT 
+            e.*,
+            COALESCE(t1.rank, t2.rank) as tranco_rank
+        FROM exploded e
+        LEFT JOIN `{PROJECT_ID}.{DATASET_ID}.tranco_top1m` t1
+          ON t1.domain = e.domain
+        LEFT JOIN `{PROJECT_ID}.{DATASET_ID}.tranco_top1m` t2
+          ON t2.domain = REGEXP_EXTRACT(e.domain, r'[^.]+\\.[^.]+$')
+          AND t1.rank IS NULL
+    ),
+    entity_metrics AS (
+        SELECT
+            entity,
+            COUNT(*) as article_count,
+            COUNTIF(tranco_rank <= 1000) as tier1_count,
+            AVG(CAST(SPLIT(V2Tone, ',')[OFFSET(0)] AS FLOAT64)) as avg_tone
+        FROM with_ranks
+        GROUP BY entity
+    ),
+    -- Find the biggest story per entity by counting distinct sources per title
+    titled AS (
+        SELECT
+            entity,
+            REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>') as title,
+            DocumentIdentifier as url,
+            domain,
+            CAST(SPLIT(V2Tone, ',')[OFFSET(0)] AS FLOAT64) as tone,
+            COALESCE(tranco_rank, 999999) as tranco_rank,
+            -- Normalize title for clustering: lowercase, strip non-alpha, take first 8 words
+            ARRAY_TO_STRING(
+                ARRAY(SELECT x FROM UNNEST(
+                    SPLIT(LOWER(REGEXP_REPLACE(
+                        REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'),
+                        r'[^a-z0-9 ]', ''
+                    )), ' ')
+                ) AS x WITH OFFSET WHERE x != '' ORDER BY OFFSET LIMIT 8),
+                ' '
+            ) as title_key
+        FROM with_ranks
+        WHERE REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>') IS NOT NULL
+    ),
+    story_reach AS (
+        SELECT
+            entity,
+            title_key,
+            COUNT(DISTINCT domain) as source_count,
+            MIN(tranco_rank) as best_rank
+        FROM titled
+        WHERE title_key != ''
+        GROUP BY entity, title_key
+    ),
+    top_story_per_entity AS (
+        SELECT entity, title_key, source_count, best_rank,
+               ROW_NUMBER() OVER (PARTITION BY entity ORDER BY source_count DESC, best_rank ASC) as rn
+        FROM story_reach
+    ),
+    top_story_url AS (
+        SELECT t.entity,
+               ARRAY_AGG(
+                   STRUCT(t2.title, t2.url, t2.tone)
+                   ORDER BY t2.tranco_rank ASC LIMIT 1
+               ) as top_articles,
+               t.source_count as top_story_source_count
+        FROM top_story_per_entity t
+        JOIN titled t2 ON t2.entity = t.entity AND t2.title_key = t.title_key
+        WHERE t.rn = 1
+        GROUP BY t.entity, t.source_count
+    ),
+    top_themes AS (
+        SELECT entity, SPLIT(theme_entry, ',')[OFFSET(0)] as theme_name
+        FROM with_ranks, UNNEST(SPLIT(V2Themes, ';')) as theme_entry
+        WHERE theme_entry != ''
+    ),
+    top_theme_per_entity AS (
+        SELECT entity, theme_name as top_theme
+        FROM (
+            SELECT entity, theme_name, COUNT(*) as cnt,
+                   ROW_NUMBER() OVER (PARTITION BY entity ORDER BY COUNT(*) DESC) as rn
+            FROM top_themes
+            GROUP BY entity, theme_name
+        )
+        WHERE rn = 1
     )
-    SELECT
-        entity,
-        COUNT(*) as article_count,
-        AVG(CAST(SPLIT(V2Tone, ',')[OFFSET(0)] AS FLOAT64)) as avg_tone,
-        -- Approximate top theme
-        APPROX_TOP_COUNT(SPLIT(V2Themes, ';')[OFFSET(0)], 1)[OFFSET(0)].value as top_theme,
-        -- Get top 1 article by tone (most positive/significant) or just any 1
-        -- ARRAY_AGG(STRUCT(title, url, tone)) would be ideal but hard to sort inside aggregation
-        -- We'll take ANY_VALUE for simplicity in this prototype, or use ARRAY_AGG limit
-        ARRAY_AGG(
-            STRUCT(
-                REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>') as title, 
-                DocumentIdentifier as url,
-                CAST(SPLIT(V2Tone, ',')[OFFSET(0)] AS FLOAT64) as tone
-            ) LIMIT 1
-        ) as top_articles
-    FROM exploded
-    GROUP BY entity
+    SELECT m.*, t.top_theme, s.top_articles, s.top_story_source_count
+    FROM entity_metrics m
+    LEFT JOIN top_theme_per_entity t USING (entity)
+    LEFT JOIN top_story_url s USING (entity)
     ORDER BY article_count DESC
     """
     

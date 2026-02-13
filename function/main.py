@@ -7,6 +7,9 @@ import json
 import os
 from urllib.parse import urlparse
 
+import sys
+from pathlib import Path
+
 import functions_framework
 import numpy as np
 import requests
@@ -14,6 +17,10 @@ from exa_py import Exa
 from google.cloud import bigquery, secretmanager
 from google import genai
 from google.genai import types
+
+# Allow importing shared config from project root
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from blocked_domains import BLOCKED_DOMAINS, build_domain_filter_sql
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -27,22 +34,7 @@ THRESHOLD = float(os.environ.get("Z_SCORE_THRESHOLD", "3.5"))
 MIN_VOLUME = 15  # minimum article count to consider a spike real
 DETECTION_WINDOW_MINUTES = 120  # look back 2 hours for spike detection
 
-# Domains that produce stock-picking / finance-spam noise
-BLOCKED_DOMAINS = [
-    "fool.com",
-    "finance.yahoo.com",
-    "tickerreport.com",
-    "themarketsdaily.com",
-    "dailypolitical.com",
-    "finanznachrichten.de",
-    "investorplace.com",
-    "insidermonkey.com",
-    "247wallst.com",
-    "stocknews.com",
-    "marketbeat.com",
-    "zacks.com",
-    "gurufocus.com",
-]
+# BLOCKED_DOMAINS imported from blocked_domains.py
 
 # ---------------------------------------------------------------------------
 # Clients (initialized once per cold start)
@@ -163,13 +155,7 @@ def process_keyword(
     window_start_int = int(window_start.strftime("%Y%m%d%H%M%S"))
     window_end_int = int(window_end.strftime("%Y%m%d%H%M%S"))
 
-    if BLOCKED_DOMAINS:
-        conditions = " AND ".join(
-            f"DocumentIdentifier NOT LIKE '%{d}%'" for d in BLOCKED_DOMAINS
-        )
-        domain_filter = f"AND {conditions}"
-    else:
-        domain_filter = ""
+    domain_filter = build_domain_filter_sql()
 
     gdelt_sql = GDELT_QUERY.format(
         partition_date=partition_date,
