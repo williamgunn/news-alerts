@@ -207,10 +207,34 @@ resource "google_project_iam_member" "function_sa_roles" {
 # Cloud Function (2nd Gen)
 # -----------------------------------------------------------------------------
 
+# Stage function code + shared modules into a single directory for the zip.
+resource "null_resource" "function_build" {
+  triggers = {
+    main_py          = filemd5("${path.module}/../function/main.py")
+    requirements     = filemd5("${path.module}/../function/requirements.txt")
+    blocked_domains  = filemd5("${path.module}/../blocked_domains.py")
+    news_analytics   = filemd5("${path.module}/../scripts/news_analytics.py")
+    scripts_init     = filemd5("${path.module}/../scripts/__init__.py")
+  }
+
+  provisioner "local-exec" {
+    command = <<-EOT
+      rm -rf ${path.module}/.build/staging
+      mkdir -p ${path.module}/.build/staging/scripts
+      cp ${path.module}/../function/main.py ${path.module}/.build/staging/
+      cp ${path.module}/../function/requirements.txt ${path.module}/.build/staging/
+      cp ${path.module}/../blocked_domains.py ${path.module}/.build/staging/
+      cp ${path.module}/../scripts/__init__.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/news_analytics.py ${path.module}/.build/staging/scripts/
+    EOT
+  }
+}
+
 data "archive_file" "function_source" {
   type        = "zip"
-  source_dir  = "${path.module}/../function"
+  source_dir  = "${path.module}/.build/staging"
   output_path = "${path.module}/.build/function-source.zip"
+  depends_on  = [null_resource.function_build]
 }
 
 resource "google_storage_bucket" "function_bucket" {
@@ -256,6 +280,9 @@ resource "google_cloudfunctions2_function" "news_alerts" {
       HISTORY_TABLE_ID   = var.history_table_id
       TARGET_KEYWORDS    = var.target_keywords
       Z_SCORE_THRESHOLD  = tostring(var.z_score_threshold)
+      # Standard Google Cloud environment variables for Vertex AI
+      GOOGLE_CLOUD_PROJECT = var.project_id
+      GOOGLE_CLOUD_LOCATION = var.region
     }
   }
 

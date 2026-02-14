@@ -18,9 +18,13 @@ from google.cloud import bigquery, secretmanager
 from google import genai
 from google.genai import types
 
-# Allow importing shared config from project root
-sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+# Allow importing shared config — works both in local dev (parent.parent = project
+# root) and Cloud Functions (parent = /workspace, where staging copies live).
+_here = Path(__file__).resolve().parent
+sys.path.insert(0, str(_here))
+sys.path.insert(0, str(_here.parent))
 from blocked_domains import BLOCKED_DOMAINS, build_domain_filter_sql
+from scripts.news_analytics import batch_translate_titles
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -187,7 +191,17 @@ def process_keyword(
     
     print(f"[{keyword}] GDELT found {len(all_articles)} total, {len(tier1_articles)} are Tier 1")
 
+    # Batch-translate non-English titles in one Gemini call
+    titles_with_text = [a for a in tier1_articles if a.get("title")]
+    if titles_with_text:
+        gemini_client = _get_gemini_client()
+        raw_titles = [a["title"] for a in titles_with_text]
+        translated = batch_translate_titles(gemini_client, raw_titles)
+        for a, t in zip(titles_with_text, translated):
+            a["title"] = t
+
     # Fetch full text via Exa for new Tier 1 articles, then log
+    exa_texts = {}
     if tier1_articles:
         existing_urls = _get_existing_urls(keyword)
         new_articles = [a for a in tier1_articles if a["url"] not in existing_urls]
@@ -237,47 +251,7 @@ def process_keyword(
     _save_to_baseline(keyword, window_start, weighted_vol)
 
 
-def analyze_spike(
-    keyword: str, articles: list[dict], exa_texts: dict
-) -> str | None:
-    """Summarize the spike using Gemini and the provided full text."""
-    # Filter for articles that actually have text
-    valid_articles = [a for a in articles if exa_texts.get(a["url"])]
-    if not valid_articles:
-        print("No full text available for analysis.")
-        return None
-
-    # Prepare results list for Gemini (mocking Exa Result object structure if needed,
-    # or just passing dicts)
-    # The existing generate_summary_with_gemini expects objects with .text and .titleattributes
-    # Let's adapt it to use the dicts we have.
-    
-    class Article:
-        def __init__(self, title, url, text):
-            self.title = title
-            self.url = url
-            self.text = text
-
-    results_objects = [
-        Article(a["title"], a["url"], exa_texts[a["url"]]) 
-        for a in valid_articles
-    ]
-    
-    return generate_summary_with_gemini(keyword, results_objects)
-
-
-def send_alert(
-    keyword: str,
-    volume: float,
-    z_score: float,
-    summary: str,
-    articles: list[dict],
-):
-    """Post a formatted alert to Slack."""
-    # Limit sources in alert to top 5
-    top_sources = articles[:5]
-    sources_data = [{"title": a["title"], "url": a["url"]} for a in top_sources]
-    send_slack_alert(keyword, int(volume), z_score, summary, sources_data)
+def _get_article_ranks(articles: list[dict]) -> list[dict]:
     """Look up Tranco ranks for article domains and attach them to article objects."""
     domain_map = {}  # cleaned_domain -> [article_indices]
     for i, a in enumerate(articles):
@@ -319,7 +293,7 @@ def send_alert(
                 rank = rank_lookup.get(".".join(parts[-2:]))
         for idx in indices:
             articles[idx]["rank"] = rank
-    
+
     return articles
 
 

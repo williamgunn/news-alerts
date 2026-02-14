@@ -1,13 +1,19 @@
 
 import os
+import sys
 import argparse
+from pathlib import Path
+
+# Allow importing from project root
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from google.cloud import bigquery
 from google import genai
-import news_analytics
+from scripts import news_analytics
 
 # --- Configuration ---
-PROJECT_ID = "news-alerts-486922"
-REGION = "us-central1"
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+REGION = os.environ.get("GCP_REGION", "us-central1")
 
 # Map display name -> list of regex search terms (case-insensitive)
 # Terms should be specific to avoid false positives (e.g. 'google gemini' vs 'gemini')
@@ -76,7 +82,8 @@ def main():
             # Handle missing titles
             raw_title = art.get('title') or "No Title"
             # Translate if needed
-            title = news_analytics.translate_title_if_needed(client, raw_title)
+            translated = news_analytics.batch_translate_titles(client, [raw_title])
+            title = translated[0]
             
             url = art.get('url') or ""
             tone = art.get('tone') or 0.0

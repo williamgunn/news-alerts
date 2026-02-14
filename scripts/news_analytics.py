@@ -13,8 +13,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from blocked_domains import build_domain_filter_sql
 
 # --- Configuration ---
-PROJECT_ID = "news-alerts-486922"
-DATASET_ID = "news_alerts"
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 
 def get_entity_metrics(bq_client, entity_config, days=1):
     """
@@ -30,12 +30,14 @@ def get_entity_metrics(bq_client, entity_config, days=1):
         term_conditions = []
         for term in terms:
             safe_term = term.lower()
-            # Basic check: Term exists in Extras or URL (strict word boundary)
-            base_check = f"(REGEXP_CONTAINS(LOWER(Extras), r'\\b{safe_term}\\b') OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'\\b{safe_term}\\b'))"
+            # Basic check: Term exists in Title (from Extras) or URL (strict word boundary)
+            # We explicitly check PAGE_TITLE to avoid matching PAGE_LINKS in Extras
+            title_expr = "LOWER(COALESCE(REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'), ''))"
+            base_check = f"(REGEXP_CONTAINS({title_expr}, r'\\b{safe_term}\\b') OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'\\b{safe_term}\\b'))"
             
             # Context check for ambiguous terms
             if safe_term in ['gemini', 'claude', 'grok', 'gemma', 'veo', 'codex', 'sora']:
-                context_check = f"(REGEXP_CONTAINS(LOWER(Extras), r'{context_regex}') OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'{context_regex}'))"
+                context_check = f"(REGEXP_CONTAINS({title_expr}, r'{context_regex}') OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'{context_regex}'))"
                 term_conditions.append(f"({base_check} AND {context_check})")
             else:
                 term_conditions.append(base_check)
@@ -102,39 +104,63 @@ def get_entity_metrics(bq_client, entity_config, days=1):
             domain,
             CAST(SPLIT(V2Tone, ',')[OFFSET(0)] AS FLOAT64) as tone,
             COALESCE(tranco_rank, 999999) as tranco_rank,
-            -- Normalize title for clustering: lowercase, strip non-alpha, take first 8 words
+            -- Normalize title for clustering: lowercase, strip non-alpha, filter stop words, trunc to 5 chars, sort
             ARRAY_TO_STRING(
-                ARRAY(SELECT x FROM UNNEST(
-                    SPLIT(LOWER(REGEXP_REPLACE(
-                        REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'),
-                        r'[^a-z0-9 ]', ''
-                    )), ' ')
-                ) AS x WITH OFFSET WHERE x != '' ORDER BY OFFSET LIMIT 8),
+                ARRAY(
+                    SELECT x FROM (
+                        SELECT SUBSTR(x, 1, 5) as x FROM UNNEST(
+                            SPLIT(REGEXP_REPLACE(
+                                LOWER(REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>')),
+                                r'[^a-z0-9 ]', ''
+                            ), ' ')
+                        ) AS x 
+                        WHERE x NOT IN ('the', 'a', 'an', 'and', 'or', 'of', 'to', 'in', 'on', 'with', 'by', 'is', 'at', 'it', 'for', 'from', 'new', 'what', 'you', 'need', 'know', 'here', 'are', 'was', 'were', 'has', 'have', 'had', 'be', 'been', 'this', 'that', 'these', 'those')
+                        AND LENGTH(x) > 1
+                    ) ORDER BY x LIMIT 6
+                ),
                 ' '
             ) as title_key
         FROM with_ranks
         WHERE REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>') IS NOT NULL
     ),
+    domain_reach AS (
+        SELECT
+            entity,
+            title_key,
+            domain,
+            MIN(tranco_rank) as rank
+        FROM titled
+        WHERE title_key != ''
+        GROUP BY entity, title_key, domain
+    ),
     story_reach AS (
         SELECT
             entity,
             title_key,
-            COUNT(DISTINCT domain) as source_count,
-            MIN(tranco_rank) as best_rank
-        FROM titled
-        WHERE title_key != ''
+            COUNT(*) as source_count,
+            SUM(CASE 
+                WHEN rank <= 1000 THEN 10 
+                WHEN rank <= 20000 THEN 3
+                ELSE 1 
+            END) as weighted_count,
+            MIN(rank) as best_rank
+        FROM domain_reach
         GROUP BY entity, title_key
     ),
     top_story_per_entity AS (
         SELECT entity, title_key, source_count, best_rank,
-               ROW_NUMBER() OVER (PARTITION BY entity ORDER BY source_count DESC, best_rank ASC) as rn
+               ROW_NUMBER() OVER (PARTITION BY entity ORDER BY weighted_count DESC, best_rank ASC) as rn
         FROM story_reach
     ),
     top_story_url AS (
         SELECT t.entity,
                ARRAY_AGG(
                    STRUCT(t2.title, t2.url, t2.tone)
-                   ORDER BY t2.tranco_rank ASC LIMIT 1
+                   ORDER BY 
+                     -- Deprioritize portals/aggregators so original news sources rank higher
+                     CASE WHEN REGEXP_CONTAINS(t2.domain, r'(^|\\.)(netscape\\.com|msn\\.com|yahoo\\.com|aol\\.com|news\\.google\\.com)$') THEN 1 ELSE 0 END ASC,
+                     t2.tranco_rank ASC 
+                   LIMIT 1
                ) as top_articles,
                t.source_count as top_story_source_count
         FROM top_story_per_entity t
@@ -211,8 +237,8 @@ def translate_title_if_needed(client: genai.Client, title: str):
         
     non_ascii = sum(1 for c in decoded_title if ord(c) > 127)
     
-    # If more than 20% are non-ASCII, assume foreign language
-    if non_ascii / len(decoded_title) < 0.2:
+    # If more than 10% are non-ASCII, assume foreign language
+    if non_ascii / len(decoded_title) < 0.1:
         return decoded_title
         
     try:
@@ -221,8 +247,73 @@ def translate_title_if_needed(client: genai.Client, title: str):
             contents=f"Translate the following news headline to English. Return ONLY the translation, nothing else.\n\nHeadline: {decoded_title}"
         )
         return response.text.strip()
-    except:
+    except Exception:
         return decoded_title
+
+def _needs_translation(title: str) -> bool:
+    """Return True if the title appears non-English (>10% non-ASCII chars)."""
+    if not title:
+        return False
+    decoded = html.unescape(title)
+    non_ascii = sum(1 for c in decoded if ord(c) > 127)
+    return non_ascii / len(decoded) >= 0.1
+
+
+def batch_translate_titles(client: genai.Client, titles: list[str]) -> list[str]:
+    """Translate a batch of non-English titles in a single Gemini call.
+
+    Accepts raw titles, decodes HTML entities, filters for those actually
+    needing translation, sends one batched request, and returns titles in
+    the same order with translations applied where needed.
+    """
+    decoded = [html.unescape(t) if t else "" for t in titles]
+    # Build list of (index, decoded_title) pairs that need translation
+    to_translate = [(i, decoded[i]) for i in range(len(decoded)) if _needs_translation(decoded[i])]
+
+    if not to_translate:
+        return decoded
+
+    # Process in chunks to stay within reasonable prompt sizes
+    CHUNK_SIZE = 50
+    for chunk_start in range(0, len(to_translate), CHUNK_SIZE):
+        chunk = to_translate[chunk_start : chunk_start + CHUNK_SIZE]
+
+        # Number each title so the model preserves ordering
+        numbered = "\n".join(f"{j+1}. {t}" for j, (_, t) in enumerate(chunk))
+        prompt = (
+            "Translate each numbered headline below to English. "
+            "Return ONLY the translations, one per line, keeping the same numbering.\n\n"
+            + numbered
+        )
+
+        try:
+            response = client.models.generate_content(
+                model="gemini-2.5-pro",
+                contents=prompt,
+            )
+            lines = response.text.strip().splitlines()
+
+            # Parse numbered responses back
+            translations = {}
+            for line in lines:
+                line = line.strip()
+                if not line:
+                    continue
+                for j in range(len(chunk)):
+                    prefix = f"{j+1}. "
+                    if line.startswith(prefix):
+                        translations[j] = line[len(prefix):]
+                        break
+
+            # Apply translations back into decoded list
+            for j, (orig_idx, _) in enumerate(chunk):
+                if j in translations:
+                    decoded[orig_idx] = translations[j]
+        except Exception:
+            pass  # Fall back to decoded (untranslated) titles for this chunk
+
+    return decoded
+
 
 def generate_battle_narrative(client: genai.Client, df, days=1):
     """

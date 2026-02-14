@@ -24,6 +24,7 @@ from urllib.parse import urlparse
 # Allow importing shared config from project root
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from blocked_domains import BLOCKED_DOMAINS, build_domain_filter_sql
+from scripts.news_analytics import batch_translate_titles
 
 from exa_py import Exa
 from google.cloud import bigquery, secretmanager
@@ -67,8 +68,8 @@ WITH gdelt_raw AS (
     AND DATE >= {window_start_int}
     AND DATE < {window_end_int}
     AND (
-      REGEXP_CONTAINS(LOWER(Extras), r'{keyword_regex}')
-      OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'{keyword_regex}')
+      REGEXP_CONTAINS(REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'), r'(?i){keyword_regex}')
+      OR REGEXP_CONTAINS(DocumentIdentifier, r'(?i){keyword_regex}')
       OR REGEXP_CONTAINS(V2Themes, r'{theme_regex}')
     )
     {domain_filter}
@@ -292,6 +293,7 @@ def fetch_daily_data(
     bq_client: bigquery.Client,
     keyword: str,
     report_date: datetime.date,
+    gemini_client: genai.Client | None = None,
 ) -> dict:
     """Fetch GDELT articles and Exa texts for a keyword on a given date."""
     day_start = datetime.datetime.combine(
@@ -333,8 +335,13 @@ def fetch_daily_data(
         dataset=DATASET_ID,
     )
     articles = []
-    for row in bq_client.query(gdelt_sql).result():
+    print(f"  Running GDELT query for {partition_date}...", file=sys.stderr)
+    query_job = bq_client.query(gdelt_sql)
+    print(f"  Job ID: {query_job.job_id}", file=sys.stderr)
+    
+    for row in query_job.result():
         title = html.unescape(row.title) if row.title else None
+
         articles.append({
             "date_int": row.DATE,
             "title": title,
@@ -348,6 +355,19 @@ def fetch_daily_data(
             "v2_themes": row.V2Themes,
             "v2_tone": row.V2Tone,
         })
+
+    # Batch-translate non-English titles (rank <= 5000) in one Gemini call
+    if gemini_client and articles:
+        translate_indices = [
+            i for i, a in enumerate(articles)
+            if a["title"] and a["tranco_rank"] is not None and a["tranco_rank"] <= 5000
+        ]
+        if translate_indices:
+            titles_to_check = [articles[i]["title"] for i in translate_indices]
+            print(f"  Translating {len(titles_to_check)} titles...", file=sys.stderr)
+            translated = batch_translate_titles(gemini_client, titles_to_check)
+            for j, idx in enumerate(translate_indices):
+                articles[idx]["title"] = translated[j]
 
     # Exa texts from article_log
     exa_sql = EXA_TEXT_QUERY.format(
@@ -652,7 +672,7 @@ def main():
     for keyword in keywords:
         print(f"Processing keyword: {keyword}...", file=sys.stderr)
 
-        data = fetch_daily_data(bq_client, keyword, report_date)
+        data = fetch_daily_data(bq_client, keyword, report_date, gemini_client)
         articles = data["articles"]
         exa_texts = data["exa_texts"]
 
