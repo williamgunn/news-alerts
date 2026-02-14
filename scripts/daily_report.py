@@ -24,7 +24,10 @@ from urllib.parse import urlparse
 # Allow importing shared config from project root
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from blocked_domains import BLOCKED_DOMAINS, build_domain_filter_sql
+from scripts import news_analytics
 from scripts.news_analytics import batch_translate_titles
+from scripts.slack_notify import post_slack_blocks
+from scripts.battle_card import COMPETITOR_CONFIG
 
 from exa_py import Exa
 from google.cloud import bigquery, secretmanager
@@ -707,12 +710,114 @@ def main():
         )
         full_report += report + "\n"
 
+        # Entity metrics (share of voice, tier 1 counts)
+        print("  Fetching entity metrics...", file=sys.stderr)
+        entity_df = news_analytics.get_entity_metrics(bq_client, COMPETITOR_CONFIG, days=1)
+        if not entity_df.empty:
+            entity_df = news_analytics.calculate_share_of_voice(entity_df)
+
+        # Send Slack notification
+        print("  Sending Slack notification...", file=sys.stderr)
+        send_daily_report_slack(
+            report_date, keyword, aggregates, narrative, articles, entity_df
+        )
+
     if args.output:
         with open(args.output, "w") as f:
             f.write(full_report)
         print(f"Report saved to {args.output}", file=sys.stderr)
     else:
         print(full_report)
+
+
+def send_daily_report_slack(
+    report_date: datetime.date,
+    keyword: str,
+    aggregates: dict,
+    narrative: str,
+    articles: list[dict],
+    entity_df=None,
+) -> None:
+    """Post a rich daily report to Slack."""
+    # Tone label
+    avg = aggregates["avg_tone"]
+    if avg > 1:
+        tone_label = f"+{avg:.1f} (positive)"
+    elif avg < -1:
+        tone_label = f"{avg:.1f} (negative)"
+    else:
+        tone_label = f"{avg:.1f} (neutral)"
+
+    blocks = [
+        {
+            "type": "header",
+            "text": {
+                "type": "plain_text",
+                "text": f":newspaper: Daily AI News — {report_date.isoformat()}",
+            },
+        },
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": narrative},
+        },
+        {
+            "type": "section",
+            "fields": [
+                {"type": "mrkdwn", "text": f"*Articles:* {aggregates['total_articles']}"},
+                {"type": "mrkdwn", "text": f"*Avg Tone:* {tone_label}"},
+            ],
+        },
+    ]
+
+    # Entity share-of-voice breakdown (from battle card query)
+    if entity_df is not None and not entity_df.empty:
+        blocks.append({"type": "divider"})
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": ":bar_chart: *Share of Voice*"},
+        })
+        for _, row in entity_df.iterrows():
+            entity = row["entity"]
+            count = row.get("article_count", 0)
+            tier1 = row.get("tier1_count", 0)
+            sov = row.get("share_of_voice", 0)
+            tone = row.get("avg_tone", 0)
+            blocks.append({
+                "type": "section",
+                "fields": [
+                    {"type": "mrkdwn", "text": f"*{entity}*\n{count} articles ({tier1} Tier 1)"},
+                    {"type": "mrkdwn", "text": f"*SoV:* {sov:.1f}%  |  *Tone:* {tone:+.1f}"},
+                ],
+            })
+
+    # Top people
+    if aggregates["top_persons"]:
+        names = ", ".join(f"{name} ({c})" for name, c in aggregates["top_persons"][:5])
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f":bust_in_silhouette: *Top People:* {names}"},
+        })
+
+    # Top articles
+    ranked = sorted(articles, key=lambda a: a.get("tranco_rank", 999999))
+    top5 = ranked[:5]
+    if top5:
+        links = "\n".join(
+            f"• <{a['url']}|{a['title']}> — {a.get('source_name', '')}"
+            for a in top5 if a.get("title")
+        )
+        blocks.append({"type": "divider"})
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f"*Top Stories*\n{links}"},
+        })
+
+    blocks.append({
+        "type": "context",
+        "elements": [{"type": "mrkdwn", "text": "Powered by News Alert Bot"}],
+    })
+
+    post_slack_blocks(blocks)
 
 
 if __name__ == "__main__":
