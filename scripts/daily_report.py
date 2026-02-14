@@ -86,7 +86,7 @@ with_rank AS (
     AND t1.rank IS NULL
 )
 SELECT * FROM with_rank
-WHERE tranco_rank IS NOT NULL AND tranco_rank <= 100000
+WHERE tranco_rank IS NOT NULL AND tranco_rank <= 1000
 ORDER BY DATE DESC
 """
 
@@ -313,7 +313,7 @@ def fetch_daily_data(
         # Broaden search for AI synonyms, topical areas, and core labs
         # Removed: siri, google deepmind, meta ai
         # Added: llm, large language model, generative ai, frontier model, ai safety, ai risk, ai policy
-        keyword_regex = r"\b(artificial intelligence|ai|genai|agi|openai|anthropic|deepmind|mistral|chatgpt|gpt-4|gpt-5|gemini|claude|llama|copilot|llm|large language model|generative ai|frontier model|ai safety|ai risk|ai policy)\b"
+        keyword_regex = r"\b(artificial intelligence|genai|agi|openai|anthropic|deepmind|mistral|chatgpt|gpt-4|gpt-5|gemini|claude|llama|copilot|llm|large language model|generative ai|frontier model|ai safety|ai risk|ai policy)\b"
         theme_regex = r"(COMPUTER_ARTIFICIAL_INTELLIGENCE|TECH_ARTIFICIAL_INTELLIGENCE)"
     else:
         # Default behavior: exact word match (safe regex)
