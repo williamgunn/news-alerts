@@ -1,17 +1,23 @@
-"""News Alerts Cloud Function — detects GDELT news volume spikes,
-fetches full article text via Exa.ai, summarizes with Gemini, and
-alerts via Slack."""
+"""News Alerts Cloud Function — unified article ingestion, spike detection,
+and daily report pipeline.
 
+Every 15 min: ingest curated GDELT articles → Exa text → article_log, then
+check for volume spikes.
+Daily at 5 PM PT: generate narrative report from article_log and post to Slack.
+"""
+
+import base64
+import csv
 import datetime
 import json
 import os
+import re
+from pathlib import Path
 from urllib.parse import urlparse
 
 import sys
-from pathlib import Path
 
 import functions_framework
-import numpy as np
 import requests
 from exa_py import Exa
 from google.cloud import bigquery, secretmanager
@@ -23,8 +29,8 @@ from google.genai import types
 _here = Path(__file__).resolve().parent
 sys.path.insert(0, str(_here))
 sys.path.insert(0, str(_here.parent))
-from blocked_domains import BLOCKED_DOMAINS, build_domain_filter_sql
-from scripts.news_analytics import batch_translate_titles
+from blocked_domains import build_domain_filter_sql
+from scripts.news_analytics import batch_translate_titles, CURATED_DOMAIN_RANKS
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -32,13 +38,23 @@ from scripts.news_analytics import batch_translate_titles
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 REGION = os.environ.get("GCP_REGION", "us-central1")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
-TABLE_ID = os.environ.get("HISTORY_TABLE_ID", "keyword_history_15min")
 KEYWORDS = [k.strip() for k in os.environ.get("TARGET_KEYWORDS", "").split(",") if k.strip()]
-THRESHOLD = float(os.environ.get("Z_SCORE_THRESHOLD", "3.5"))
-MIN_VOLUME = 15  # minimum article count to consider a spike real
-DETECTION_WINDOW_MINUTES = 120  # look back 2 hours for spike detection
+SPIKE_Z_THRESHOLD = 3.0
+SPIKE_MIN_VOLUME = 5
 
-# BLOCKED_DOMAINS imported from blocked_domains.py
+ARTICLE_LOG_TABLE = "article_log"
+TRANCO_TABLE = "tranco_top1m"
+
+# Keyword regex for AI news (shared between ingestion and daily report)
+AI_KEYWORD_REGEX = (
+    r"\b(artificial intelligence|genai|agi|openai|anthropic|deepmind|mistral|"
+    r"chatgpt|gpt-4|gpt-5|gemini|claude|llama|copilot|llm|large language model|"
+    r"generative ai|frontier model|ai safety|ai risk|ai policy)\b"
+)
+AI_THEME_REGEX = r"(COMPUTER_ARTIFICIAL_INTELLIGENCE|TECH_ARTIFICIAL_INTELLIGENCE)"
+
+# Eastern timezone for baseline calculations
+ET = datetime.timezone(datetime.timedelta(hours=-5))
 
 # ---------------------------------------------------------------------------
 # Clients (initialized once per cold start)
@@ -46,27 +62,19 @@ DETECTION_WINDOW_MINUTES = 120  # look back 2 hours for spike detection
 bq_client = bigquery.Client(project=PROJECT_ID)
 secrets_client = secretmanager.SecretManagerServiceClient()
 
-# Lazy-init Gemini client
 _gemini_client = None
-
 def _get_gemini_client():
     global _gemini_client
     if _gemini_client is None:
         _gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
     return _gemini_client
 
-
 def _get_secret(secret_id: str) -> str:
-    """Fetch the latest version of a secret from Secret Manager."""
     name = f"projects/{PROJECT_ID}/secrets/{secret_id}/versions/latest"
     response = secrets_client.access_secret_version(request={"name": name})
     return response.payload.data.decode("UTF-8")
 
-
-# Lazy-init Exa client (needs secret at runtime)
 _exa_client = None
-
-
 def _get_exa() -> Exa:
     global _exa_client
     if _exa_client is None:
@@ -75,58 +83,49 @@ def _get_exa() -> Exa:
 
 
 # ---------------------------------------------------------------------------
-# Entry point
+# SQL Templates
 # ---------------------------------------------------------------------------
 
-@functions_framework.cloud_event
-def main(cloud_event):
-    """Triggered by Pub/Sub every 15 minutes (Cloud Functions 2nd Gen
-    receives a CloudEvent)."""
-    now_utc = datetime.datetime.now(datetime.timezone.utc)
-    window_start = now_utc - datetime.timedelta(minutes=DETECTION_WINDOW_MINUTES)
-
-    for keyword in KEYWORDS:
-        process_keyword(keyword, window_start, now_utc)
-
-
-# ---------------------------------------------------------------------------
-# Detection (GDELT + BigQuery)
-# ---------------------------------------------------------------------------
-
-GDELT_QUERY = """
-SELECT
-  DATE,
-  COALESCE(
-    REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'),
-    DocumentIdentifier
-  ) AS title,
-  DocumentIdentifier AS url,
-  TranslationInfo
-FROM `gdelt-bq.gdeltv2.gkg_partitioned`
-WHERE _PARTITIONTIME = TIMESTAMP('{partition_date}')
-  AND DATE >= {window_start_int}
-  AND DATE < {window_end_int}
-  AND LOWER(Extras) LIKE '%{keyword_lower}%'
-  {domain_filter}
+GDELT_INGEST_QUERY = """
+WITH gdelt_raw AS (
+  SELECT
+    DATE,
+    COALESCE(
+      REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'),
+      DocumentIdentifier
+    ) AS title,
+    DocumentIdentifier AS url,
+    TranslationInfo,
+    REGEXP_REPLACE(NET.HOST(DocumentIdentifier), r'^www\\.', '') AS domain,
+    V2Tone,
+    V2Persons,
+    V2Organizations,
+    V2Themes,
+    V2Locations
+  FROM `gdelt-bq.gdeltv2.gkg_partitioned`
+  WHERE _PARTITIONTIME = TIMESTAMP('{partition_date}')
+    AND DATE >= {window_start_int}
+    AND DATE < {window_end_int}
+    AND (
+      REGEXP_CONTAINS(REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'), r'(?i){keyword_regex}')
+      OR REGEXP_CONTAINS(DocumentIdentifier, r'(?i){keyword_regex}')
+      OR REGEXP_CONTAINS(V2Themes, r'{theme_regex}')
+    )
+    {domain_filter}
+),
+with_rank AS (
+  SELECT g.*,
+    COALESCE(t1.rank, t2.rank) AS tranco_rank
+  FROM gdelt_raw g
+  LEFT JOIN `{project}.{dataset}.{tranco_table}` t1
+    ON t1.domain = g.domain
+  LEFT JOIN `{project}.{dataset}.{tranco_table}` t2
+    ON t2.domain = REGEXP_EXTRACT(g.domain, r'[^.]+\\\\.[^.]+$')
+    AND t1.rank IS NULL
+)
+SELECT * FROM with_rank
+WHERE tranco_rank IS NOT NULL AND tranco_rank <= 1000
 ORDER BY DATE DESC
-"""
-
-ARTICLE_LOG_TABLE = "article_log"
-TRANCO_TABLE = "tranco_top1m"
-
-# Weight tiers based on Tranco rank
-WEIGHT_TIERS = [
-    (1_000, 10),       # top 1K: major outlets
-    (10_000, 5),       # top 10K: well-known
-    (100_000, 2),      # top 100K: niche but legitimate
-    (1_000_000, 1),    # top 1M: long tail
-]
-WEIGHT_UNKNOWN = 0.5   # not in Tranco at all
-
-DOMAIN_RANKS_QUERY = """
-SELECT domain, rank
-FROM `{project}.{dataset}.{table}`
-WHERE domain IN UNNEST(@domains)
 """
 
 EXISTING_URLS_QUERY = """
@@ -136,192 +135,161 @@ WHERE keyword = @keyword
   AND discovered_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 3 DAY)
 """
 
-BASELINE_QUERY = """
+# Spike baseline: count articles per hour on weekdays only, from the
+# previous weekday 6 AM ET to today 6 AM ET.
+SPIKE_BASELINE_QUERY = """
+WITH hourly AS (
+  SELECT
+    TIMESTAMP_TRUNC(discovered_at, HOUR) AS hour_ts,
+    COUNT(*) AS article_count
+  FROM `{project}.{dataset}.{table}`
+  WHERE keyword = @keyword
+    AND discovered_at >= @baseline_start
+    AND discovered_at < @baseline_end
+  GROUP BY hour_ts
+)
 SELECT
   AVG(article_count) AS mean_count,
   STDDEV(article_count) AS stddev_count
+FROM hourly
+"""
+
+SPIKE_CURRENT_QUERY = """
+SELECT COUNT(*) AS article_count
 FROM `{project}.{dataset}.{table}`
 WHERE keyword = @keyword
-  AND event_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 7 DAY)
+  AND discovered_at >= @hour_start
+  AND discovered_at < @hour_end
+"""
+
+SPIKE_ARTICLES_QUERY = """
+SELECT title, url, exa_text, domain
+FROM `{project}.{dataset}.{table}`
+WHERE keyword = @keyword
+  AND discovered_at >= @hour_start
+  AND discovered_at < @hour_end
+  AND exa_text IS NOT NULL
+ORDER BY discovered_at DESC
+LIMIT 10
 """
 
 
-def process_keyword(
-    keyword: str,
-    window_start: datetime.datetime,
-    window_end: datetime.datetime,
-):
-    """Query GDELT for current volume, compare to 7-day baseline, and
-    trigger analysis if a spike is detected."""
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
 
-    # --- Current volume from GDELT ---
+@functions_framework.cloud_event
+def main(cloud_event):
+    """Dispatch based on Pub/Sub message content."""
+    # Parse mode from Pub/Sub message
+    mode = "ingest"
+    try:
+        data = cloud_event.data
+        msg_data = base64.b64decode(data["message"]["data"]).decode("utf-8")
+        payload = json.loads(msg_data)
+        mode = payload.get("mode", "ingest")
+    except Exception:
+        pass
+
+    if mode == "daily_report":
+        _run_daily_report()
+    else:
+        for keyword in KEYWORDS:
+            ingest_articles(keyword)
+            check_spike(keyword)
+
+
+# ---------------------------------------------------------------------------
+# Article Ingestion
+# ---------------------------------------------------------------------------
+
+def _parse_srclc(translation_info: str | None) -> str | None:
+    """Extract source language code from GDELT TranslationInfo.
+    Returns None for English articles."""
+    if not translation_info:
+        return None
+    m = re.match(r"srclc:(\w+)", translation_info)
+    return m.group(1) if m else None
+
+
+def ingest_articles(keyword: str):
+    """Query GDELT for the last 15 min, filter to curated domains,
+    translate titles, fetch Exa text, and store in article_log."""
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    window_start = now_utc - datetime.timedelta(minutes=15)
+
     partition_date = window_start.strftime("%Y-%m-%d")
     window_start_int = int(window_start.strftime("%Y%m%d%H%M%S"))
-    window_end_int = int(window_end.strftime("%Y%m%d%H%M%S"))
+    window_end_int = int(now_utc.strftime("%Y%m%d%H%M%S"))
 
     domain_filter = build_domain_filter_sql()
+    curated_domains = set(CURATED_DOMAIN_RANKS.keys())
 
-    gdelt_sql = GDELT_QUERY.format(
+    gdelt_sql = GDELT_INGEST_QUERY.format(
         partition_date=partition_date,
         window_start_int=window_start_int,
         window_end_int=window_end_int,
-        keyword_lower=keyword.lower().replace("'", "\\'"),
+        keyword_regex=AI_KEYWORD_REGEX,
+        theme_regex=AI_THEME_REGEX,
         domain_filter=domain_filter,
+        project=PROJECT_ID,
+        dataset=DATASET_ID,
+        tranco_table=TRANCO_TABLE,
     )
+
     all_articles = []
     for row in bq_client.query(gdelt_sql).result():
+        # Filter to curated domains
+        if row.domain not in curated_domains:
+            continue
+
         date_str = str(row.DATE)
         published_at = datetime.datetime.strptime(date_str, "%Y%m%d%H%M%S").replace(
             tzinfo=datetime.timezone.utc
         )
+        srclc = _parse_srclc(row.TranslationInfo)
+
         all_articles.append({
             "published_at": published_at.isoformat(),
             "title": row.title,
             "url": row.url,
+            "domain": row.domain,
+            "srclc": srclc,
+            "v2_tone": row.V2Tone,
+            "v2_persons": row.V2Persons,
+            "v2_organizations": row.V2Organizations,
+            "v2_themes": row.V2Themes,
+            "v2_locations": row.V2Locations,
         })
-    
+
     if not all_articles:
-        _save_to_baseline(keyword, window_start, 0.0)
+        print(f"[{keyword}] No curated-domain articles in last 15 min")
         return
 
-    # --- Rank Lookup & Tier 1 Filtering ---
-    # We only process/log Tier 1 sources (top 1k) to keep Exa costs under control.
-    articles_with_ranks = _get_article_ranks(all_articles)
-    tier1_articles = [a for a in articles_with_ranks if a.get("rank") is not None and a["rank"] <= 1000]
-    
-    print(f"[{keyword}] GDELT found {len(all_articles)} total, {len(tier1_articles)} are Tier 1")
+    # Dedup against existing article_log
+    existing_urls = _get_existing_urls(keyword)
+    new_articles = [a for a in all_articles if a["url"] not in existing_urls]
 
-    # Batch-translate non-English titles in one Gemini call
-    titles_with_text = [a for a in tier1_articles if a.get("title")]
-    if titles_with_text:
+    if not new_articles:
+        print(f"[{keyword}] {len(all_articles)} articles found, all already logged")
+        return
+
+    print(f"[{keyword}] {len(new_articles)} new curated articles to ingest")
+
+    # Translate non-English titles
+    non_english = [a for a in new_articles if a["srclc"] is not None and a.get("title")]
+    if non_english:
         gemini_client = _get_gemini_client()
-        raw_titles = [a["title"] for a in titles_with_text]
+        raw_titles = [a["title"] for a in non_english]
         translated = batch_translate_titles(gemini_client, raw_titles)
-        for a, t in zip(titles_with_text, translated):
+        for a, t in zip(non_english, translated):
             a["title"] = t
 
-    # Fetch full text via Exa for new Tier 1 articles, then log
-    exa_texts = {}
-    if tier1_articles:
-        existing_urls = _get_existing_urls(keyword)
-        new_articles = [a for a in tier1_articles if a["url"] not in existing_urls]
-        exa_texts = _fetch_exa_texts(new_articles) if new_articles else {}
-        _save_articles(keyword, tier1_articles, source="gdelt", exa_texts=exa_texts)
+    # Fetch full text from Exa
+    exa_texts = _fetch_exa_texts(new_articles)
 
-    # --- Weighted volume (using only Tier 1) ---
-    weighted_vol = sum(_rank_to_weight(a.get("rank")) for a in tier1_articles)
-
-    # --- Historical baseline ---
-    baseline_sql = BASELINE_QUERY.format(
-        project=PROJECT_ID, dataset=DATASET_ID, table=TABLE_ID
-    )
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ScalarQueryParameter("keyword", "STRING", keyword)
-        ]
-    )
-    mean_count, stddev_count = 0.0, 0.0
-    for row in bq_client.query(baseline_sql, job_config=job_config).result():
-        mean_count = row.mean_count or 0.0
-        stddev_count = row.stddev_count or 0.0
-
-    # --- Z-score ---
-    if stddev_count > 0:
-        z_score = (weighted_vol - mean_count) / stddev_count
-    else:
-        z_score = 0.0 if weighted_vol <= mean_count else float("inf")
-
-    print(
-        f"[{keyword}] weighted={weighted_vol:.1f} mean={mean_count:.1f} std={stddev_count:.1f} z={z_score:.2f}"
-    )
-
-    # --- Decision ---
-    if z_score > THRESHOLD and weighted_vol > MIN_VOLUME:
-        print(f">>> SPIKE DETECTED for '{keyword}' <<<")
-        # Reuse exa_texts if we have them, otherwise fetch
-        if not exa_texts and tier1_articles:
-             print(f"Fetching full text for analysis...")
-             exa_texts = _fetch_exa_texts(tier1_articles)
-        
-        summary = analyze_spike(keyword, tier1_articles, exa_texts)
-        if summary:
-            send_alert(keyword, weighted_vol, z_score, summary, tier1_articles)
-
-    # --- Save weighted count to baseline table ---
-    _save_to_baseline(keyword, window_start, weighted_vol)
-
-
-def _get_article_ranks(articles: list[dict]) -> list[dict]:
-    """Look up Tranco ranks for article domains and attach them to article objects."""
-    domain_map = {}  # cleaned_domain -> [article_indices]
-    for i, a in enumerate(articles):
-        try:
-            host = urlparse(a["url"]).hostname or ""
-        except Exception:
-            host = ""
-        cleaned = host.removeprefix("www.")
-        domain_map.setdefault(cleaned, []).append(i)
-
-    domains = list(domain_map.keys())
-    if not domains:
-        return articles
-
-    all_candidates = set(domains)
-    for d in domains:
-        parts = d.split(".")
-        if len(parts) > 2:
-            all_candidates.add(".".join(parts[-2:]))
-
-    sql = DOMAIN_RANKS_QUERY.format(
-        project=PROJECT_ID, dataset=DATASET_ID, table=TRANCO_TABLE
-    )
-    job_config = bigquery.QueryJobConfig(
-        query_parameters=[
-            bigquery.ArrayQueryParameter("domains", "STRING", list(all_candidates))
-        ]
-    )
-    rank_lookup = {}
-    for row in bq_client.query(sql, job_config=job_config).result():
-        rank_lookup[row.domain] = row.rank
-
-    # Attach ranks to articles
-    for domain, indices in domain_map.items():
-        rank = rank_lookup.get(domain)
-        if rank is None:
-            parts = domain.split(".")
-            if len(parts) > 2:
-                rank = rank_lookup.get(".".join(parts[-2:]))
-        for idx in indices:
-            articles[idx]["rank"] = rank
-
-    return articles
-
-
-def _rank_to_weight(rank: int | None) -> float:
-    """Convert a Tranco rank to a weight. Lower rank = higher weight."""
-    if rank is None:
-        return WEIGHT_UNKNOWN
-    for threshold, weight in WEIGHT_TIERS:
-        if rank <= threshold:
-            return weight
-    return WEIGHT_UNKNOWN
-
-
-def _save_to_baseline(
-    keyword: str, window_start: datetime.datetime, count: float
-):
-    """Insert the current window count into the baseline BigQuery table."""
-    table_ref = f"{PROJECT_ID}.{DATASET_ID}.{TABLE_ID}"
-    rows = [
-        {
-            "event_timestamp": window_start.isoformat(),
-            "keyword": keyword,
-            "article_count": count,
-        }
-    ]
-    errors = bq_client.insert_rows_json(table_ref, rows)
-    if errors:
-        print(f"BigQuery insert errors: {errors}")
+    # Store to article_log
+    _save_articles(keyword, new_articles, exa_texts)
 
 
 def _get_existing_urls(keyword: str) -> set[str]:
@@ -338,42 +306,42 @@ def _get_existing_urls(keyword: str) -> set[str]:
 
 
 def _fetch_exa_texts(articles: list[dict]) -> dict[str, str]:
-    """Fetch full article text from Exa for the given articles."""
+    """Fetch full article text from Exa in 50-URL batches."""
     urls = [a["url"] for a in articles]
     if not urls:
         return {}
-    try:
-        response = _get_exa().get_contents(urls, text=True)
-        texts = {r.url: r.text for r in response.results if r.text}
-        print(f"Exa: fetched text for {len(texts)}/{len(urls)} articles")
-        return texts
-    except Exception as exc:
-        print(f"Exa API error (non-fatal): {exc}")
-        return {}
+
+    texts = {}
+    chunk_size = 50
+    for i in range(0, len(urls), chunk_size):
+        chunk = urls[i:i + chunk_size]
+        try:
+            response = _get_exa().get_contents(chunk, text=True)
+            for r in response.results:
+                if r.text:
+                    texts[r.url] = r.text
+        except Exception as exc:
+            print(f"Exa API error (non-fatal): {exc}")
+
+    print(f"Exa: fetched text for {len(texts)}/{len(urls)} articles")
+    return texts
 
 
 def _save_articles(
     keyword: str,
     articles: list[dict],
-    source: str = "gdelt",
-    exa_texts: dict | None = None,
+    exa_texts: dict[str, str],
 ):
-    """Insert articles into the article_log table."""
+    """Insert articles into article_log."""
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     table_ref = f"{PROJECT_ID}.{DATASET_ID}.{ARTICLE_LOG_TABLE}"
-    exa_texts = exa_texts or {}
 
+    # Dedup within batch
     seen = {}
     for a in articles:
         if a["url"] not in seen:
             seen[a["url"]] = a
-
-    existing_urls = _get_existing_urls(keyword)
-    unique = [a for a in seen.values() if a["url"] not in existing_urls]
-
-    if not unique:
-        print(f"No new articles to log ({source}) for '{keyword}' (all duplicates)")
-        return
+    unique = list(seen.values())
 
     rows = [
         {
@@ -382,8 +350,15 @@ def _save_articles(
             "published_at": a["published_at"],
             "title": a.get("title"),
             "url": a["url"],
-            "source": source,
+            "domain": a.get("domain"),
+            "source": "ingest",
+            "srclc": a.get("srclc"),
             "exa_text": exa_texts.get(a["url"]),
+            "v2_tone": a.get("v2_tone"),
+            "v2_persons": a.get("v2_persons"),
+            "v2_organizations": a.get("v2_organizations"),
+            "v2_themes": a.get("v2_themes"),
+            "v2_locations": a.get("v2_locations"),
         }
         for a in unique
     ]
@@ -391,81 +366,127 @@ def _save_articles(
     if errors:
         print(f"Article log insert errors: {errors}")
     else:
-        print(f"Logged {len(rows)} articles ({source}) for '{keyword}'")
+        print(f"Logged {len(rows)} articles for '{keyword}'")
 
 
 # ---------------------------------------------------------------------------
-# Analysis (Exa + Gemini) & Alerting (Slack)
+# Spike Detection
 # ---------------------------------------------------------------------------
 
+def _get_baseline_window(now_utc: datetime.datetime):
+    """Return (baseline_start, baseline_end) for spike detection.
+    Baseline = 6 AM ET previous weekday to 6 AM ET today.
+    Skips weekends. For Monday, uses Friday."""
+    now_et = now_utc.astimezone(ET)
+    today_6am = now_et.replace(hour=6, minute=0, second=0, microsecond=0)
+    if now_et < today_6am:
+        today_6am -= datetime.timedelta(days=1)
 
-def analyze_spike(
-    keyword: str, articles: list[dict], exa_texts: dict
-) -> str | None:
-    """Summarize the spike using Gemini and the provided full text."""
-    # Filter for articles that actually have text
-    valid_articles = [a for a in articles if exa_texts.get(a["url"])]
-    if not valid_articles:
-        print("No full text available for analysis.")
-        return None
+    # Find previous weekday (Mon=0 .. Sun=6)
+    prev = today_6am - datetime.timedelta(days=1)
+    while prev.weekday() >= 5:  # Saturday=5, Sunday=6
+        prev = prev - datetime.timedelta(days=1)
 
-    # Helper class to mimic Exa result object structure for existing gemini function
-    class Article:
-        def __init__(self, title, url, text):
-            self.title = title
-            self.url = url
-            self.text = text
-
-    results_objects = [
-        Article(a["title"], a["url"], exa_texts[a["url"]]) 
-        for a in valid_articles
-    ]
-    
-    return generate_summary_with_gemini(keyword, results_objects)
+    baseline_start = prev.replace(hour=6, minute=0, second=0, microsecond=0)
+    baseline_end = today_6am
+    return baseline_start.astimezone(datetime.timezone.utc), baseline_end.astimezone(datetime.timezone.utc)
 
 
-def send_alert(
+def check_spike(keyword: str):
+    """Check if there's a volume spike in the past hour compared to
+    the weekday baseline."""
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    hour_end = now_utc
+    hour_start = now_utc - datetime.timedelta(hours=1)
+
+    # Current hour count
+    sql = SPIKE_CURRENT_QUERY.format(
+        project=PROJECT_ID, dataset=DATASET_ID, table=ARTICLE_LOG_TABLE
+    )
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("keyword", "STRING", keyword),
+            bigquery.ScalarQueryParameter("hour_start", "TIMESTAMP", hour_start),
+            bigquery.ScalarQueryParameter("hour_end", "TIMESTAMP", hour_end),
+        ]
+    )
+    current_count = 0
+    for row in bq_client.query(sql, job_config=job_config).result():
+        current_count = row.article_count
+
+    # Baseline from previous weekday
+    baseline_start, baseline_end = _get_baseline_window(now_utc)
+    baseline_sql = SPIKE_BASELINE_QUERY.format(
+        project=PROJECT_ID, dataset=DATASET_ID, table=ARTICLE_LOG_TABLE
+    )
+    baseline_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("keyword", "STRING", keyword),
+            bigquery.ScalarQueryParameter("baseline_start", "TIMESTAMP", baseline_start),
+            bigquery.ScalarQueryParameter("baseline_end", "TIMESTAMP", baseline_end),
+        ]
+    )
+    mean_count, stddev_count = 0.0, 0.0
+    for row in bq_client.query(baseline_sql, job_config=baseline_config).result():
+        mean_count = row.mean_count or 0.0
+        stddev_count = row.stddev_count or 0.0
+
+    # Z-score
+    if stddev_count > 0:
+        z_score = (current_count - mean_count) / stddev_count
+    else:
+        z_score = 0.0 if current_count <= mean_count else float("inf")
+
+    print(
+        f"[{keyword}] spike check: count={current_count} mean={mean_count:.1f} "
+        f"std={stddev_count:.1f} z={z_score:.2f}"
+    )
+
+    if z_score > SPIKE_Z_THRESHOLD and current_count > SPIKE_MIN_VOLUME:
+        print(f">>> SPIKE DETECTED for '{keyword}' <<<")
+        _handle_spike(keyword, current_count, z_score, hour_start, hour_end)
+
+
+def _handle_spike(
     keyword: str,
-    volume: float,
+    volume: int,
     z_score: float,
-    summary: str,
-    articles: list[dict],
+    hour_start: datetime.datetime,
+    hour_end: datetime.datetime,
 ):
-    """Post a formatted alert to Slack."""
-    # Limit sources in alert to top 5
-    top_sources = articles[:5]
-    sources_data = [{"title": a["title"], "url": a["url"]} for a in top_sources]
-    send_slack_alert(keyword, int(volume), z_score, summary, sources_data)
+    """Read recent articles from article_log, summarize with Gemini,
+    and send Slack alert."""
+    sql = SPIKE_ARTICLES_QUERY.format(
+        project=PROJECT_ID, dataset=DATASET_ID, table=ARTICLE_LOG_TABLE
+    )
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("keyword", "STRING", keyword),
+            bigquery.ScalarQueryParameter("hour_start", "TIMESTAMP", hour_start),
+            bigquery.ScalarQueryParameter("hour_end", "TIMESTAMP", hour_end),
+        ]
+    )
+    articles = []
+    for row in bq_client.query(sql, job_config=job_config).result():
+        articles.append({
+            "title": row.title,
+            "url": row.url,
+            "exa_text": row.exa_text,
+            "domain": row.domain,
+        })
 
+    if not articles:
+        print("No articles with text available for spike summary.")
+        return
 
-# ---------------------------------------------------------------------------
-# Gemini summarization
-# ---------------------------------------------------------------------------
-
-SYSTEM_INSTRUCTION = """You are an expert senior news editor. A specific keyword \
-has just seen a statistical spike in news coverage. Your job is to read the provided \
-full-text articles published during this spike window and synthesize a single, \
-accurate, declarative sentence explaining WHY this is trending.
-
-Guidelines:
-1. Start your sentence with "News is trending because..."
-2. Focus on the specific actions, announcements, or events driving the coverage.
-3. Avoid vague attribution like "various outlets report".
-4. Synthesize facts across multiple articles if they are reporting the same event.
-5. If the articles are mere opinion pieces or lack a clear news event driver, state \
-that the trend appears driven by commentary rather than a specific new event."""
-
-
-def generate_summary_with_gemini(keyword: str, results_list) -> str:
-    """Build a context block from Exa results and call Gemini for a
-    one-sentence summary."""
+    # Build Gemini summary
     context_block = ""
-    for i, res in enumerate(results_list):
-        text = (res.text[:3000] + "...") if res.text else "No text available"
+    for i, a in enumerate(articles):
+        text = (a["exa_text"][:3000] + "...") if len(a["exa_text"]) > 3000 else a["exa_text"]
         context_block += (
             f"--- ARTICLE {i + 1} ---\n"
-            f"TITLE: {res.title}\n"
-            f"SOURCE: {res.url}\n"
+            f"TITLE: {a['title']}\n"
+            f"SOURCE: {a['domain']}\n"
             f"TEXT:\n{text}\n\n"
         )
 
@@ -475,53 +496,40 @@ def generate_summary_with_gemini(keyword: str, results_list) -> str:
         "Explain the trend in one sentence based on the text above."
     )
 
-    try:
-        safety_settings = [
-            types.SafetySetting(
-                category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
-                threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
-            ),
-            types.SafetySetting(
-                category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
-                threshold=types.HarmBlockThreshold.BLOCK_MEDIUM_AND_ABOVE,
-            ),
-        ]
+    system_instruction = (
+        "You are an expert senior news editor. A specific keyword has just seen a "
+        "statistical spike in news coverage. Your job is to read the provided "
+        "full-text articles published during this spike window and synthesize a single, "
+        "accurate, declarative sentence explaining WHY this is trending.\n\n"
+        "Guidelines:\n"
+        "1. Start your sentence with 'News is trending because...'\n"
+        "2. Focus on the specific actions, announcements, or events driving the coverage.\n"
+        "3. Avoid vague attribution like 'various outlets report'.\n"
+        "4. Synthesize facts across multiple articles if they are reporting the same event.\n"
+        "5. If the articles are mere opinion pieces or lack a clear news event driver, state "
+        "that the trend appears driven by commentary rather than a specific new event."
+    )
 
+    try:
         client = _get_gemini_client()
         response = client.models.generate_content(
             model="gemini-2.5-pro",
-            contents=[SYSTEM_INSTRUCTION, user_prompt],
+            contents=[system_instruction, user_prompt],
             config=types.GenerateContentConfig(
-                max_output_tokens=1024, 
+                max_output_tokens=1024,
                 temperature=0.2,
-                safety_settings=safety_settings,
             ),
         )
-        return response.text.strip()
+        summary = response.text.strip()
     except Exception as exc:
-        print(f"Vertex AI error: {exc}")
-        return f"Error generating summary for {keyword}."
+        print(f"Gemini error: {exc}")
+        summary = f"Error generating summary for {keyword}."
 
-
-# ---------------------------------------------------------------------------
-# Slack alert
-# ---------------------------------------------------------------------------
-
-
-def send_slack_alert(
-    keyword: str,
-    volume: int,
-    z_score: float,
-    summary: str,
-    sources: list[dict],
-):
-    """Post a formatted alert to Slack via Incoming Webhook."""
-    slack_url = _get_secret("slack_webhook_url")
-
+    # Send Slack alert
     source_links = "\n".join(
-        f"• <{s['url']}|{s['title']}>" for s in sources
+        f"• <{a['url']}|{a['title']}>" for a in articles[:5]
     )
-
+    slack_url = _get_secret("slack_webhook_url")
     payload = {
         "blocks": [
             {
@@ -544,16 +552,22 @@ def send_slack_alert(
             },
             {
                 "type": "section",
-                "text": {
-                    "type": "mrkdwn",
-                    "text": f"*Sources:*\n{source_links}",
-                },
+                "text": {"type": "mrkdwn", "text": f"*Sources:*\n{source_links}"},
             },
         ]
     }
-
     resp = requests.post(slack_url, json=payload, timeout=10)
     if resp.status_code != 200:
         print(f"Slack error {resp.status_code}: {resp.text}")
     else:
         print(f"Slack alert sent for '{keyword}'")
+
+
+# ---------------------------------------------------------------------------
+# Daily Report Dispatch
+# ---------------------------------------------------------------------------
+
+def _run_daily_report():
+    """Import and run the daily report pipeline."""
+    from scripts.daily_report import run_cloud_report
+    run_cloud_report()

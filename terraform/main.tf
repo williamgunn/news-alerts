@@ -51,6 +51,17 @@ resource "google_cloud_scheduler_job" "news_alerts_schedule" {
   }
 }
 
+resource "google_cloud_scheduler_job" "daily_report_schedule" {
+  name      = "daily-report-schedule"
+  schedule  = "0 17 * * *"
+  time_zone = "America/Los_Angeles"
+
+  pubsub_target {
+    topic_name = google_pubsub_topic.news_alerts_trigger.id
+    data       = base64encode("{\"mode\": \"daily_report\"}")
+  }
+}
+
 # -----------------------------------------------------------------------------
 # BigQuery
 # -----------------------------------------------------------------------------
@@ -102,6 +113,12 @@ resource "google_bigquery_table" "article_log" {
     field = "discovered_at"
   }
 
+  # Schema may drift when new columns are added via streaming inserts
+  # before Terraform applies. Ignore to avoid unnecessary replacements.
+  lifecycle {
+    ignore_changes = [schema]
+  }
+
   schema = jsonencode([
     {
       name        = "discovered_at"
@@ -125,7 +142,7 @@ resource "google_bigquery_table" "article_log" {
       name        = "title"
       type        = "STRING"
       mode        = "NULLABLE"
-      description = "Page title from GDELT Extras"
+      description = "Page title (English, translated if needed)"
     },
     {
       name        = "url"
@@ -134,16 +151,58 @@ resource "google_bigquery_table" "article_log" {
       description = "Article URL"
     },
     {
+      name        = "domain"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Cleaned domain (e.g. cnn.com)"
+    },
+    {
       name        = "source"
       type        = "STRING"
       mode        = "REQUIRED"
-      description = "How the article was found: gdelt or exa"
+      description = "How the article was found: ingest, backfill, etc."
+    },
+    {
+      name        = "srclc"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Source language code from GDELT TranslationInfo (NULL = English)"
     },
     {
       name        = "exa_text"
       type        = "STRING"
       mode        = "NULLABLE"
       description = "Full article text fetched via Exa"
+    },
+    {
+      name        = "v2_tone"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Raw V2Tone string from GDELT"
+    },
+    {
+      name        = "v2_persons"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "V2Persons from GDELT"
+    },
+    {
+      name        = "v2_organizations"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "V2Organizations from GDELT"
+    },
+    {
+      name        = "v2_themes"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "V2Themes from GDELT"
+    },
+    {
+      name        = "v2_locations"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "V2Locations from GDELT"
     }
   ])
 }
@@ -214,7 +273,11 @@ resource "null_resource" "function_build" {
     requirements     = filemd5("${path.module}/../function/requirements.txt")
     blocked_domains  = filemd5("${path.module}/../blocked_domains.py")
     news_analytics   = filemd5("${path.module}/../scripts/news_analytics.py")
+    daily_report     = filemd5("${path.module}/../scripts/daily_report.py")
+    slack_notify     = filemd5("${path.module}/../scripts/slack_notify.py")
+    battle_card      = filemd5("${path.module}/../scripts/battle_card.py")
     scripts_init     = filemd5("${path.module}/../scripts/__init__.py")
+    curated_domains  = filemd5("${path.module}/../deduplicated_domains.csv")
   }
 
   provisioner "local-exec" {
@@ -224,8 +287,12 @@ resource "null_resource" "function_build" {
       cp ${path.module}/../function/main.py ${path.module}/.build/staging/
       cp ${path.module}/../function/requirements.txt ${path.module}/.build/staging/
       cp ${path.module}/../blocked_domains.py ${path.module}/.build/staging/
+      cp ${path.module}/../deduplicated_domains.csv ${path.module}/.build/staging/
       cp ${path.module}/../scripts/__init__.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/news_analytics.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/daily_report.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/slack_notify.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/battle_card.py ${path.module}/.build/staging/scripts/
     EOT
   }
 }
@@ -270,7 +337,7 @@ resource "google_cloudfunctions2_function" "news_alerts" {
     max_instance_count    = 1
     available_memory      = "1Gi"
     available_cpu         = "1"
-    timeout_seconds       = 300
+    timeout_seconds       = 540
     service_account_email = google_service_account.function_sa.email
 
     environment_variables = {

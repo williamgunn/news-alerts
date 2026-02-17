@@ -1,8 +1,8 @@
 """Daily AI News Report Generator.
 
-Queries GDELT GKG for rich structured data (entities, themes, locations, tone),
-joins with Tranco rankings for quality filtering, pulls Exa full text from
-article_log, and optionally generates a Gemini narrative summary.
+Reads pre-ingested articles from article_log (populated every 15 min by the
+Cloud Function), ranks by curated domain list, generates a Gemini narrative,
+and posts to Slack.
 
 Usage:
     python scripts/daily_report.py                       # today, defaults
@@ -17,132 +17,43 @@ import argparse
 import csv
 import datetime
 import html
+import os
 import sys
 from collections import Counter
 from pathlib import Path
-from urllib.parse import urlparse
 
 # Allow importing shared config from project root
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from blocked_domains import BLOCKED_DOMAINS, build_domain_filter_sql
 from scripts import news_analytics
-from scripts.news_analytics import batch_translate_titles
+from scripts.news_analytics import CURATED_DOMAIN_RANKS
 from scripts.slack_notify import post_slack_blocks
 from scripts.battle_card import COMPETITOR_CONFIG
 
-from exa_py import Exa
-from google.cloud import bigquery, secretmanager
+from google.cloud import bigquery
 from google import genai
 from google.genai import types
 
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-PROJECT_ID = "news-alerts-486922"
-REGION = "us-central1"
-DATASET_ID = "news_alerts"
-
-# Curated domain rankings for top-article selection (lower = better).
-_DOMAIN_RANKS_FILE = Path(__file__).resolve().parent.parent / "deduplicated_domains.csv"
-CURATED_DOMAIN_RANKS: dict[str, int] = {}
-if _DOMAIN_RANKS_FILE.exists():
-    with open(_DOMAIN_RANKS_FILE) as f:
-        for row in csv.DictReader(f):
-            CURATED_DOMAIN_RANKS[row["domain"]] = int(row["rank"])
-
-# BLOCKED_DOMAINS imported from blocked_domains.py
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+REGION = os.environ.get("GCP_REGION", "us-central1")
+DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 
 # ---------------------------------------------------------------------------
-# SQL Templates
+# SQL
 # ---------------------------------------------------------------------------
 
-GDELT_DAILY_QUERY = """
-WITH gdelt_raw AS (
-  SELECT
-    DATE,
-    COALESCE(
-      REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'),
-      DocumentIdentifier
-    ) AS title,
-    DocumentIdentifier AS url,
-    SourceCommonName AS source_name,
-    V2Persons,
-    V2Organizations,
-    V2Locations,
-    V2Themes,
-    V2Tone,
-    REGEXP_REPLACE(NET.HOST(DocumentIdentifier), r'^www\\.', '') AS domain
-  FROM `gdelt-bq.gdeltv2.gkg_partitioned`
-  WHERE _PARTITIONTIME = TIMESTAMP('{partition_date}')
-    AND DATE >= {window_start_int}
-    AND DATE < {window_end_int}
-    AND (
-      REGEXP_CONTAINS(REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'), r'(?i){keyword_regex}')
-      OR REGEXP_CONTAINS(DocumentIdentifier, r'(?i){keyword_regex}')
-      OR REGEXP_CONTAINS(V2Themes, r'{theme_regex}')
-    )
-    {domain_filter}
-),
-with_rank AS (
-  SELECT
-    g.*,
-    COALESCE(t1.rank, t2.rank) AS tranco_rank
-  FROM gdelt_raw g
-  LEFT JOIN `{project}.{dataset}.tranco_top1m` t1
-    ON t1.domain = g.domain
-  LEFT JOIN `{project}.{dataset}.tranco_top1m` t2
-    ON t2.domain = REGEXP_EXTRACT(g.domain, r'[^.]+\\.[^.]+$')
-    AND t1.rank IS NULL
-),
-ranked AS (
-  SELECT *
-  FROM with_rank
-  WHERE tranco_rank IS NOT NULL AND tranco_rank <= 1000
-),
--- Deduplicate syndicated copies: cluster by normalized title,
--- prefer the URL from the original publisher over aggregators.
-with_title_key AS (
-  SELECT *,
-    ARRAY_TO_STRING(
-      ARRAY(
-        SELECT SUBSTR(x, 1, 5) AS x FROM UNNEST(
-          SPLIT(REGEXP_REPLACE(LOWER(title), r'[^a-z0-9 ]', ''), ' ')
-        ) AS x
-        WHERE x NOT IN ('the','a','an','and','or','of','to','in','on','with','by','is','at','it','for','from','new','what','you','need','know','here','are','was','were','has','have','had','be','been','this','that','these','those')
-          AND LENGTH(x) > 1
-        ORDER BY x LIMIT 6
-      ),
-      ' '
-    ) AS title_key
-  FROM ranked
-),
-deduped AS (
-  SELECT *,
-    ROW_NUMBER() OVER (
-      PARTITION BY title_key
-      ORDER BY
-        -- 1) Prefer URL whose domain matches the source attribution
-        CASE WHEN domain = REGEXP_REPLACE(source_name, r'^www\\.', '') THEN 0 ELSE 1 END ASC,
-        -- 2) Deprioritize known aggregators
-        CASE WHEN REGEXP_CONTAINS(domain, r'(^|\\.)(msn\\.com|yahoo\\.com|aol\\.com|news\\.google\\.com|netscape\\.com)$') THEN 1 ELSE 0 END ASC,
-        -- 3) Prefer highest-ranked domain
-        tranco_rank ASC
-    ) AS dedup_rn
-  FROM with_title_key
-  WHERE title_key != ''
-)
-SELECT * EXCEPT(title_key, dedup_rn) FROM deduped
-WHERE dedup_rn = 1
-ORDER BY DATE DESC
-"""
-
-EXA_TEXT_QUERY = """
-SELECT url, exa_text
+ARTICLE_LOG_QUERY = """
+SELECT
+  title, url, domain, srclc, exa_text,
+  v2_tone, v2_persons, v2_organizations, v2_themes, v2_locations,
+  discovered_at
 FROM `{project}.{dataset}.article_log`
 WHERE keyword = @keyword
-  AND discovered_at >= TIMESTAMP('{day_start}')
-  AND discovered_at < TIMESTAMP('{day_end}')
-  AND exa_text IS NOT NULL
+  AND discovered_at >= @day_start
+  AND discovered_at < @day_end
+ORDER BY discovered_at DESC
 """
 
 # ---------------------------------------------------------------------------
@@ -165,109 +76,10 @@ Guidelines:
 entirely — they are noise, not news. Focus on actual events, announcements, \
 policy changes, and technological developments."""
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-def get_secret(secret_id: str) -> str:
-    """Fetch the latest version of a secret from Secret Manager."""
-    client = secretmanager.SecretManagerServiceClient()
-    name = f"projects/{PROJECT_ID}/secrets/{secret_id}/versions/latest"
-    response = client.access_secret_version(request={"name": name})
-    return response.payload.data.decode("UTF-8")
-
-
-def backfill_tier1_texts(
-    articles: list[dict],
-    exa_texts: dict,
-    bq_client: bigquery.Client,
-    keyword: str,
-) -> None:
-    """
-    Identify Tier 1 articles (rank <= 1000) missing full text,
-    fetch them from Exa, and persist to BigQuery.
-    Updates exa_texts in-place.
-    """
-    # Identify missing Tier 1 articles
-    missing_urls = []
-    for a in articles:
-        if (
-            a.get("tranco_rank") is not None
-            and a["tranco_rank"] <= 1000
-            and a["url"] not in exa_texts
-        ):
-            missing_urls.append(a["url"])
-
-    if not missing_urls:
-        return
-
-    print(f"  Backfilling text for {len(missing_urls)} Tier 1 articles...", file=sys.stderr)
-
-    # Fetch from Exa
-    try:
-        exa_api_key = get_secret("exa_api_key")
-        exa = Exa(exa_api_key)
-        # Exa batch limit is often 100, chunk if necessary
-        chunk_size = 50 
-        new_texts = {}
-        
-        for i in range(0, len(missing_urls), chunk_size):
-            chunk = missing_urls[i : i + chunk_size]
-            try:
-                response = exa.get_contents(chunk, text=True)
-                for res in response.results:
-                    if res.text:
-                        new_texts[res.url] = res.text
-            except Exception as e:
-                print(f"    Exa batch error: {e}", file=sys.stderr)
-
-    except Exception as e:
-        print(f"  Failed to init Exa or fetch texts: {e}", file=sys.stderr)
-        return
-
-    if not new_texts:
-        return
-
-    # Update in-memory dict
-    exa_texts.update(new_texts)
-
-    # Persist to BigQuery (article_log)
-    table_ref = f"{PROJECT_ID}.{DATASET_ID}.article_log"
-    rows_to_insert = []
-    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-    # We need to find the original article metadata for the log
-    article_map = {a["url"]: a for a in articles}
-
-    for url, text in new_texts.items():
-        meta = article_map.get(url)
-        if not meta:
-            continue
-            
-        # Convert GDELT date integer (YYYYMMDDHHMMSS) to ISO format
-        # or just use current time as discovered_at
-        rows_to_insert.append({
-            "discovered_at": now_iso,
-            "keyword": keyword,
-            "published_at": now_iso, # Approximation if not parsing GDELT date perfectly
-            "title": meta["title"],
-            "url": url,
-            "source": "backfill_daily_report",
-            "exa_text": text,
-        })
-
-    if rows_to_insert:
-        errors = bq_client.insert_rows_json(table_ref, rows_to_insert)
-        if errors:
-            print(f"  BQ Insert Errors: {errors}", file=sys.stderr)
-        else:
-            print(f"  Persisted {len(rows_to_insert)} articles to BigQuery.", file=sys.stderr)
-
 
 # ---------------------------------------------------------------------------
 # V2 field parsers
 # ---------------------------------------------------------------------------
-
 
 def parse_v2_entities(raw: str | None) -> list[str]:
     """Parse V2Persons or V2Organizations.
@@ -313,15 +125,13 @@ def parse_v2_themes(raw: str | None) -> list[str]:
         parts = entry.rsplit(",", 1)
         if parts:
             code = parts[0].strip()
-            # Filter out very short/noisy codes
             if len(code) > 5:
                 themes.append(code)
     return themes
 
 
 def parse_v2_tone(raw: str | None) -> float | None:
-    """Parse V2Tone. Format: tone,pos,neg,polarity,arf,sg_rf,wordcount
-    Returns the overall tone score (first component)."""
+    """Parse V2Tone. Returns the overall tone score (first component)."""
     if not raw:
         return None
     try:
@@ -334,110 +144,51 @@ def parse_v2_tone(raw: str | None) -> float | None:
 # Data fetching
 # ---------------------------------------------------------------------------
 
-
-def fetch_daily_data(
+def load_articles_from_log(
     bq_client: bigquery.Client,
     keyword: str,
     report_date: datetime.date,
-    gemini_client: genai.Client | None = None,
-) -> dict:
-    """Fetch GDELT articles and Exa texts for a keyword on a given date."""
+) -> list[dict]:
+    """Load articles for a given date from article_log."""
     day_start = datetime.datetime.combine(
         report_date, datetime.time.min, tzinfo=datetime.timezone.utc
     )
     day_end = day_start + datetime.timedelta(days=1)
-    partition_date = report_date.strftime("%Y-%m-%d")
-    window_start_int = int(day_start.strftime("%Y%m%d%H%M%S"))
-    window_end_int = int(day_end.strftime("%Y%m%d%H%M%S"))
 
-    # Build blocked domain filter
-    domain_filter = build_domain_filter_sql()
-
-    # Keyword expansion
-    keyword_lower = keyword.lower()
-    if keyword_lower == "artificial intelligence":
-        # Broaden search for AI synonyms, topical areas, and core labs
-        # Removed: siri, google deepmind, meta ai
-        # Added: llm, large language model, generative ai, frontier model, ai safety, ai risk, ai policy
-        keyword_regex = r"\b(artificial intelligence|genai|agi|openai|anthropic|deepmind|mistral|chatgpt|gpt-4|gpt-5|gemini|claude|llama|copilot|llm|large language model|generative ai|frontier model|ai safety|ai risk|ai policy)\b"
-        theme_regex = r"(COMPUTER_ARTIFICIAL_INTELLIGENCE|TECH_ARTIFICIAL_INTELLIGENCE)"
-    else:
-        # Default behavior: exact word match (safe regex)
-        import re
-        safe_kw = re.escape(keyword_lower)
-        keyword_regex = f"\b{safe_kw}\b"
-        # For custom keywords, themes are harder to guess, so we match V2Themes loosely
-        theme_regex = safe_kw.upper().replace(" ", "_")
-
-    # GDELT query with Tranco filter
-    gdelt_sql = GDELT_DAILY_QUERY.format(
-        partition_date=partition_date,
-        window_start_int=window_start_int,
-        window_end_int=window_end_int,
-        keyword_regex=keyword_regex,
-        theme_regex=theme_regex,
-        domain_filter=domain_filter,
-        project=PROJECT_ID,
-        dataset=DATASET_ID,
-    )
-    articles = []
-    print(f"  Running GDELT query for {partition_date}...", file=sys.stderr)
-    query_job = bq_client.query(gdelt_sql)
-    print(f"  Job ID: {query_job.job_id}", file=sys.stderr)
-    
-    for row in query_job.result():
-        title = html.unescape(row.title) if row.title else None
-
-        articles.append({
-            "date_int": row.DATE,
-            "title": title,
-            "url": row.url,
-            "source_name": row.source_name,
-            "domain": row.domain,
-            "tranco_rank": row.tranco_rank,
-            "v2_persons": row.V2Persons,
-            "v2_organizations": row.V2Organizations,
-            "v2_locations": row.V2Locations,
-            "v2_themes": row.V2Themes,
-            "v2_tone": row.V2Tone,
-        })
-
-    # Batch-translate non-English titles (rank <= 5000) in one Gemini call
-    if gemini_client and articles:
-        translate_indices = [
-            i for i, a in enumerate(articles)
-            if a["title"] and a["tranco_rank"] is not None and a["tranco_rank"] <= 5000
-        ]
-        if translate_indices:
-            titles_to_check = [articles[i]["title"] for i in translate_indices]
-            print(f"  Translating {len(titles_to_check)} titles...", file=sys.stderr)
-            translated = batch_translate_titles(gemini_client, titles_to_check)
-            for j, idx in enumerate(translate_indices):
-                articles[idx]["title"] = translated[j]
-
-    # Exa texts from article_log
-    exa_sql = EXA_TEXT_QUERY.format(
-        project=PROJECT_ID,
-        dataset=DATASET_ID,
-        day_start=day_start.isoformat(),
-        day_end=day_end.isoformat(),
+    sql = ARTICLE_LOG_QUERY.format(
+        project=PROJECT_ID, dataset=DATASET_ID
     )
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
-            bigquery.ScalarQueryParameter("keyword", "STRING", keyword)
+            bigquery.ScalarQueryParameter("keyword", "STRING", keyword),
+            bigquery.ScalarQueryParameter("day_start", "TIMESTAMP", day_start),
+            bigquery.ScalarQueryParameter("day_end", "TIMESTAMP", day_end),
         ]
     )
-    exa_texts = {}
-    for row in bq_client.query(exa_sql, job_config=job_config).result():
-        exa_texts[row.url] = row.exa_text
 
-    return {"articles": articles, "exa_texts": exa_texts}
+    print(f"  Loading articles from article_log for {report_date}...", file=sys.stderr)
+    articles = []
+    for row in bq_client.query(sql, job_config=job_config).result():
+        title = html.unescape(row.title) if row.title else None
+        articles.append({
+            "title": title,
+            "url": row.url,
+            "domain": row.domain,
+            "srclc": row.srclc,
+            "exa_text": row.exa_text,
+            "v2_tone": row.v2_tone,
+            "v2_persons": row.v2_persons,
+            "v2_organizations": row.v2_organizations,
+            "v2_themes": row.v2_themes,
+            "v2_locations": row.v2_locations,
+        })
+
+    return articles
 
 
 # ---------------------------------------------------------------------------
 # Aggregation
 # ---------------------------------------------------------------------------
-
 
 def aggregate_data(articles: list[dict]) -> dict:
     """Aggregate parsed GDELT data into structured summaries."""
@@ -449,14 +200,14 @@ def aggregate_data(articles: list[dict]) -> dict:
     tones = []
 
     for article in articles:
-        all_persons.update(parse_v2_entities(article["v2_persons"]))
-        all_orgs.update(parse_v2_entities(article["v2_organizations"]))
-        all_themes.update(parse_v2_themes(article["v2_themes"]))
-        all_locations.update(parse_v2_locations(article["v2_locations"]))
+        all_persons.update(parse_v2_entities(article.get("v2_persons")))
+        all_orgs.update(parse_v2_entities(article.get("v2_organizations")))
+        all_themes.update(parse_v2_themes(article.get("v2_themes")))
+        all_locations.update(parse_v2_locations(article.get("v2_locations")))
         if article.get("domain"):
             all_sources[article["domain"]] += 1
 
-        tone = parse_v2_tone(article["v2_tone"])
+        tone = parse_v2_tone(article.get("v2_tone"))
         if tone is not None:
             article["tone_score"] = tone
             tones.append(tone)
@@ -491,15 +242,14 @@ def aggregate_data(articles: list[dict]) -> dict:
 # Gemini narrative
 # ---------------------------------------------------------------------------
 
-
 def generate_daily_narrative(
     client: genai.Client,
     keyword: str,
     aggregates: dict,
-    exa_texts: dict,
     articles: list[dict],
 ) -> str:
-    """Generate a 3-5 sentence narrative summary with Gemini."""
+    """Generate a 3-5 sentence narrative summary with Gemini.
+    Articles should be pre-sorted by curated domain rank."""
     context = f'KEYWORD: "{keyword}"\n'
     context += f"TOTAL ARTICLES: {aggregates['total_articles']}\n"
     context += f"AVERAGE TONE: {aggregates['avg_tone']:.1f}\n\n"
@@ -519,13 +269,14 @@ def generate_daily_narrative(
         ) + "\n"
     context += "\n"
 
-    # Full article texts (top by Tranco rank, up to 15)
+    # Full article texts (top 15 by curated rank, with exa_text)
     context += "FULL ARTICLE TEXTS:\n"
-    ranked = sorted(articles, key=lambda a: a.get("tranco_rank", 999999))
     texts_included = 0
-    for article in ranked:
-        text = exa_texts.get(article["url"])
-        if text and texts_included < 15:
+    for article in articles:
+        if texts_included >= 15:
+            break
+        text = article.get("exa_text")
+        if text:
             truncated = text[:2000] + "..." if len(text) > 2000 else text
             context += f"\n--- ARTICLE ---\n"
             context += f"TITLE: {article['title']}\n"
@@ -556,7 +307,6 @@ def generate_daily_narrative(
 # Report formatting
 # ---------------------------------------------------------------------------
 
-
 def format_report(
     report_date: datetime.date,
     keyword: str,
@@ -564,7 +314,8 @@ def format_report(
     narrative: str,
     articles: list[dict],
 ) -> str:
-    """Format the final report as a human-readable string."""
+    """Format the final report as a human-readable string.
+    Articles should be pre-sorted by curated domain rank."""
     lines = []
     lines.append(f"=== DAILY AI NEWS REPORT -- {report_date.isoformat()} ===")
     lines.append(
@@ -572,12 +323,10 @@ def format_report(
     )
     lines.append("")
 
-    # Narrative
     lines.append("NARRATIVE SUMMARY")
     lines.append(narrative)
     lines.append("")
 
-    # Top entities
     lines.append("TOP ENTITIES")
     if aggregates["top_persons"]:
         lines.append(
@@ -595,14 +344,12 @@ def format_report(
         )
     lines.append("")
 
-    # Top themes
     lines.append("TOP THEMES")
     if aggregates["top_themes"]:
         for code, count in aggregates["top_themes"]:
             lines.append(f"  {code} ({count})")
     lines.append("")
 
-    # Top locations
     lines.append("TOP LOCATIONS")
     if aggregates["top_locations"]:
         lines.append(
@@ -648,11 +395,9 @@ def format_report(
         )
     lines.append("")
 
-    # Top articles (by curated domain rank, falling back to Tranco)
+    # Top articles (by curated domain rank)
     lines.append("TOP ARTICLES")
-    curated = [a for a in articles if a.get("domain") in CURATED_DOMAIN_RANKS]
-    ranked = sorted(curated, key=lambda a: CURATED_DOMAIN_RANKS.get(a["domain"], 999))
-    for i, article in enumerate(ranked[:10], 1):
+    for i, article in enumerate(articles[:10], 1):
         tone_str = (
             f"{article['tone_score']:+.1f}"
             if "tone_score" in article
@@ -669,9 +414,114 @@ def format_report(
 
 
 # ---------------------------------------------------------------------------
-# CLI entry point
+# Slack notification
 # ---------------------------------------------------------------------------
 
+def send_daily_report_slack(
+    report_date: datetime.date,
+    keyword: str,
+    aggregates: dict,
+    narrative: str,
+    articles: list[dict],
+    entity_df=None,
+) -> None:
+    """Post a rich daily report to Slack.
+    Articles should be pre-sorted by curated domain rank."""
+    avg = aggregates["avg_tone"]
+    if avg > 1:
+        tone_label = f"+{avg:.1f} (positive)"
+    elif avg < -1:
+        tone_label = f"{avg:.1f} (negative)"
+    else:
+        tone_label = f"{avg:.1f} (neutral)"
+
+    blocks = [
+        {
+            "type": "header",
+            "text": {
+                "type": "plain_text",
+                "text": f":newspaper: Daily AI News — {report_date.isoformat()}",
+            },
+        },
+        {
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": narrative},
+        },
+        {
+            "type": "section",
+            "fields": [
+                {"type": "mrkdwn", "text": f"*Articles:* {aggregates['total_articles']}"},
+                {"type": "mrkdwn", "text": f"*Avg Tone:* {tone_label}"},
+            ],
+        },
+    ]
+
+    # Entity share-of-voice breakdown
+    if entity_df is not None and not entity_df.empty:
+        blocks.append({"type": "divider"})
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": ":bar_chart: *Share of Voice*"},
+        })
+        for _, row in entity_df.iterrows():
+            entity = row["entity"]
+            count = row.get("article_count", 0)
+            tier1 = row.get("tier1_count", 0)
+            sov = row.get("share_of_voice", 0)
+            tone = row.get("avg_tone", 0)
+            blocks.append({
+                "type": "section",
+                "fields": [
+                    {"type": "mrkdwn", "text": f"*{entity}*\n{count} articles ({tier1} Tier 1)"},
+                    {"type": "mrkdwn", "text": f"*SoV:* {sov:.1f}%  |  *Tone:* {tone:+.1f}"},
+                ],
+            })
+
+    # Top people
+    if aggregates["top_persons"]:
+        names = ", ".join(f"{name} ({c})" for name, c in aggregates["top_persons"][:5])
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f":bust_in_silhouette: *Top People:* {names}"},
+        })
+
+    # Top articles
+    top5 = [a for a in articles[:5] if a.get("title")]
+    if top5:
+        links = "\n".join(
+            f"• <{a['url']}|{a['title']}> — {a.get('domain', '')}"
+            for a in top5
+        )
+        blocks.append({"type": "divider"})
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f"*Top Stories*\n{links}"},
+        })
+
+    blocks.append({
+        "type": "context",
+        "elements": [{"type": "mrkdwn", "text": "Powered by News Alert Bot"}],
+    })
+
+    post_slack_blocks(blocks)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _rank_articles(articles: list[dict]) -> list[dict]:
+    """Sort articles by curated domain rank. Articles from non-curated
+    domains go to the end."""
+    return sorted(
+        articles,
+        key=lambda a: CURATED_DOMAIN_RANKS.get(a.get("domain", ""), 9999),
+    )
+
+
+# ---------------------------------------------------------------------------
+# CLI entry point
+# ---------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(
@@ -709,7 +559,6 @@ def main():
 
     keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
 
-    # Init clients
     bq_client = bigquery.Client(project=PROJECT_ID)
     gemini_client = None
     if not args.skip_gemini:
@@ -719,9 +568,7 @@ def main():
     for keyword in keywords:
         print(f"Processing keyword: {keyword}...", file=sys.stderr)
 
-        data = fetch_daily_data(bq_client, keyword, report_date, gemini_client)
-        articles = data["articles"]
-        exa_texts = data["exa_texts"]
+        articles = load_articles_from_log(bq_client, keyword, report_date)
 
         if not articles:
             print(
@@ -730,14 +577,14 @@ def main():
             )
             continue
 
+        with_text = sum(1 for a in articles if a.get("exa_text"))
         print(
-            f"  Found {len(articles)} articles "
-            f"({len(exa_texts)} with full text)",
+            f"  Found {len(articles)} articles ({with_text} with full text)",
             file=sys.stderr,
         )
 
-        # Backfill missing Tier 1 texts
-        backfill_tier1_texts(articles, exa_texts, bq_client, keyword)
+        # Rank by curated domain for Gemini context and top stories
+        ranked_articles = _rank_articles(articles)
 
         aggregates = aggregate_data(articles)
 
@@ -746,11 +593,11 @@ def main():
         else:
             print("  Generating Gemini narrative...", file=sys.stderr)
             narrative = generate_daily_narrative(
-                gemini_client, keyword, aggregates, exa_texts, articles
+                gemini_client, keyword, aggregates, ranked_articles
             )
 
         report = format_report(
-            report_date, keyword, aggregates, narrative, articles
+            report_date, keyword, aggregates, narrative, ranked_articles
         )
         full_report += report + "\n"
 
@@ -763,7 +610,7 @@ def main():
         # Send Slack notification
         print("  Sending Slack notification...", file=sys.stderr)
         send_daily_report_slack(
-            report_date, keyword, aggregates, narrative, articles, entity_df
+            report_date, keyword, aggregates, narrative, ranked_articles, entity_df
         )
 
     if args.output:
@@ -774,94 +621,39 @@ def main():
         print(full_report)
 
 
-def send_daily_report_slack(
-    report_date: datetime.date,
-    keyword: str,
-    aggregates: dict,
-    narrative: str,
-    articles: list[dict],
-    entity_df=None,
-) -> None:
-    """Post a rich daily report to Slack."""
-    # Tone label
-    avg = aggregates["avg_tone"]
-    if avg > 1:
-        tone_label = f"+{avg:.1f} (positive)"
-    elif avg < -1:
-        tone_label = f"{avg:.1f} (negative)"
-    else:
-        tone_label = f"{avg:.1f} (neutral)"
+def run_cloud_report():
+    """Entry point for Cloud Function invocation (no CLI args).
+    Reports on today's articles."""
+    report_date = datetime.datetime.now(datetime.timezone.utc).date()
+    keyword = "artificial intelligence"
 
-    blocks = [
-        {
-            "type": "header",
-            "text": {
-                "type": "plain_text",
-                "text": f":newspaper: Daily AI News — {report_date.isoformat()}",
-            },
-        },
-        {
-            "type": "section",
-            "text": {"type": "mrkdwn", "text": narrative},
-        },
-        {
-            "type": "section",
-            "fields": [
-                {"type": "mrkdwn", "text": f"*Articles:* {aggregates['total_articles']}"},
-                {"type": "mrkdwn", "text": f"*Avg Tone:* {tone_label}"},
-            ],
-        },
-    ]
+    bq_client = bigquery.Client(project=PROJECT_ID)
+    gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
 
-    # Entity share-of-voice breakdown (from battle card query)
-    if entity_df is not None and not entity_df.empty:
-        blocks.append({"type": "divider"})
-        blocks.append({
-            "type": "section",
-            "text": {"type": "mrkdwn", "text": ":bar_chart: *Share of Voice*"},
-        })
-        for _, row in entity_df.iterrows():
-            entity = row["entity"]
-            count = row.get("article_count", 0)
-            tier1 = row.get("tier1_count", 0)
-            sov = row.get("share_of_voice", 0)
-            tone = row.get("avg_tone", 0)
-            blocks.append({
-                "type": "section",
-                "fields": [
-                    {"type": "mrkdwn", "text": f"*{entity}*\n{count} articles ({tier1} Tier 1)"},
-                    {"type": "mrkdwn", "text": f"*SoV:* {sov:.1f}%  |  *Tone:* {tone:+.1f}"},
-                ],
-            })
+    articles = load_articles_from_log(bq_client, keyword, report_date)
+    if not articles:
+        print(f"No articles found for '{keyword}' on {report_date}")
+        return
 
-    # Top people
-    if aggregates["top_persons"]:
-        names = ", ".join(f"{name} ({c})" for name, c in aggregates["top_persons"][:5])
-        blocks.append({
-            "type": "section",
-            "text": {"type": "mrkdwn", "text": f":bust_in_silhouette: *Top People:* {names}"},
-        })
+    ranked_articles = _rank_articles(articles)
+    aggregates = aggregate_data(articles)
 
-    # Top articles (curated domains only, ranked by curated rank)
-    curated = [a for a in articles if a.get("domain") in CURATED_DOMAIN_RANKS]
-    top5 = sorted(curated, key=lambda a: CURATED_DOMAIN_RANKS.get(a["domain"], 999))[:5]
-    if top5:
-        links = "\n".join(
-            f"• <{a['url']}|{a['title']}> — {a.get('domain', '')}"
-            for a in top5 if a.get("title")
-        )
-        blocks.append({"type": "divider"})
-        blocks.append({
-            "type": "section",
-            "text": {"type": "mrkdwn", "text": f"*Top Stories*\n{links}"},
-        })
+    print(f"Generating daily report: {len(articles)} articles, "
+          f"{sum(1 for a in articles if a.get('exa_text'))} with text")
 
-    blocks.append({
-        "type": "context",
-        "elements": [{"type": "mrkdwn", "text": "Powered by News Alert Bot"}],
-    })
+    narrative = generate_daily_narrative(
+        gemini_client, keyword, aggregates, ranked_articles
+    )
 
-    post_slack_blocks(blocks)
+    # Entity metrics
+    entity_df = news_analytics.get_entity_metrics(bq_client, COMPETITOR_CONFIG, days=1)
+    if not entity_df.empty:
+        entity_df = news_analytics.calculate_share_of_voice(entity_df)
+
+    send_daily_report_slack(
+        report_date, keyword, aggregates, narrative, ranked_articles, entity_df
+    )
+    print("Daily report sent to Slack.")
 
 
 if __name__ == "__main__":
