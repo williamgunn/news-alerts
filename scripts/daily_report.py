@@ -14,6 +14,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import csv
 import datetime
 import html
 import sys
@@ -41,6 +42,14 @@ PROJECT_ID = "news-alerts-486922"
 REGION = "us-central1"
 DATASET_ID = "news_alerts"
 
+# Curated domain rankings for top-article selection (lower = better).
+_DOMAIN_RANKS_FILE = Path(__file__).resolve().parent.parent / "deduplicated_domains.csv"
+CURATED_DOMAIN_RANKS: dict[str, int] = {}
+if _DOMAIN_RANKS_FILE.exists():
+    with open(_DOMAIN_RANKS_FILE) as f:
+        for row in csv.DictReader(f):
+            CURATED_DOMAIN_RANKS[row["domain"]] = int(row["rank"])
+
 # BLOCKED_DOMAINS imported from blocked_domains.py
 
 # ---------------------------------------------------------------------------
@@ -51,7 +60,6 @@ GDELT_DAILY_QUERY = """
 WITH gdelt_raw AS (
   SELECT
     DATE,
-    -- Prefer English translation if available
     COALESCE(
       REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'),
       DocumentIdentifier
@@ -63,9 +71,7 @@ WITH gdelt_raw AS (
     V2Locations,
     V2Themes,
     V2Tone,
-    REGEXP_REPLACE(NET.HOST(DocumentIdentifier), r'^www\\.', '') AS domain,
-    -- Filter for English content or translated content
-    TranslationInfo
+    REGEXP_REPLACE(NET.HOST(DocumentIdentifier), r'^www\\.', '') AS domain
   FROM `gdelt-bq.gdeltv2.gkg_partitioned`
   WHERE _PARTITIONTIME = TIMESTAMP('{partition_date}')
     AND DATE >= {window_start_int}
@@ -87,9 +93,46 @@ with_rank AS (
   LEFT JOIN `{project}.{dataset}.tranco_top1m` t2
     ON t2.domain = REGEXP_EXTRACT(g.domain, r'[^.]+\\.[^.]+$')
     AND t1.rank IS NULL
+),
+ranked AS (
+  SELECT *
+  FROM with_rank
+  WHERE tranco_rank IS NOT NULL AND tranco_rank <= 1000
+),
+-- Deduplicate syndicated copies: cluster by normalized title,
+-- prefer the URL from the original publisher over aggregators.
+with_title_key AS (
+  SELECT *,
+    ARRAY_TO_STRING(
+      ARRAY(
+        SELECT SUBSTR(x, 1, 5) AS x FROM UNNEST(
+          SPLIT(REGEXP_REPLACE(LOWER(title), r'[^a-z0-9 ]', ''), ' ')
+        ) AS x
+        WHERE x NOT IN ('the','a','an','and','or','of','to','in','on','with','by','is','at','it','for','from','new','what','you','need','know','here','are','was','were','has','have','had','be','been','this','that','these','those')
+          AND LENGTH(x) > 1
+        ORDER BY x LIMIT 6
+      ),
+      ' '
+    ) AS title_key
+  FROM ranked
+),
+deduped AS (
+  SELECT *,
+    ROW_NUMBER() OVER (
+      PARTITION BY title_key
+      ORDER BY
+        -- 1) Prefer URL whose domain matches the source attribution
+        CASE WHEN domain = REGEXP_REPLACE(source_name, r'^www\\.', '') THEN 0 ELSE 1 END ASC,
+        -- 2) Deprioritize known aggregators
+        CASE WHEN REGEXP_CONTAINS(domain, r'(^|\\.)(msn\\.com|yahoo\\.com|aol\\.com|news\\.google\\.com|netscape\\.com)$') THEN 1 ELSE 0 END ASC,
+        -- 3) Prefer highest-ranked domain
+        tranco_rank ASC
+    ) AS dedup_rn
+  FROM with_title_key
+  WHERE title_key != ''
 )
-SELECT * FROM with_rank
-WHERE tranco_rank IS NOT NULL AND tranco_rank <= 1000
+SELECT * EXCEPT(title_key, dedup_rn) FROM deduped
+WHERE dedup_rn = 1
 ORDER BY DATE DESC
 """
 
@@ -410,8 +453,8 @@ def aggregate_data(articles: list[dict]) -> dict:
         all_orgs.update(parse_v2_entities(article["v2_organizations"]))
         all_themes.update(parse_v2_themes(article["v2_themes"]))
         all_locations.update(parse_v2_locations(article["v2_locations"]))
-        if article["source_name"]:
-            all_sources[article["source_name"]] += 1
+        if article.get("domain"):
+            all_sources[article["domain"]] += 1
 
         tone = parse_v2_tone(article["v2_tone"])
         if tone is not None:
@@ -486,7 +529,7 @@ def generate_daily_narrative(
             truncated = text[:2000] + "..." if len(text) > 2000 else text
             context += f"\n--- ARTICLE ---\n"
             context += f"TITLE: {article['title']}\n"
-            context += f"SOURCE: {article['source_name']}\n"
+            context += f"SOURCE: {article['domain']}\n"
             context += f"TEXT:\n{truncated}\n"
             texts_included += 1
 
@@ -605,9 +648,10 @@ def format_report(
         )
     lines.append("")
 
-    # Top articles (by Tranco rank)
+    # Top articles (by curated domain rank, falling back to Tranco)
     lines.append("TOP ARTICLES")
-    ranked = sorted(articles, key=lambda a: a.get("tranco_rank", 999999))
+    curated = [a for a in articles if a.get("domain") in CURATED_DOMAIN_RANKS]
+    ranked = sorted(curated, key=lambda a: CURATED_DOMAIN_RANKS.get(a["domain"], 999))
     for i, article in enumerate(ranked[:10], 1):
         tone_str = (
             f"{article['tone_score']:+.1f}"
@@ -615,7 +659,7 @@ def format_report(
             else "N/A"
         )
         lines.append(
-            f"  {i}. {article['title']} -- {article['source_name']} "
+            f"  {i}. {article['title']} -- {article['domain']} "
             f"-- tone: {tone_str}"
         )
         lines.append(f"     {article['url']}")
@@ -798,12 +842,12 @@ def send_daily_report_slack(
             "text": {"type": "mrkdwn", "text": f":bust_in_silhouette: *Top People:* {names}"},
         })
 
-    # Top articles
-    ranked = sorted(articles, key=lambda a: a.get("tranco_rank", 999999))
-    top5 = ranked[:5]
+    # Top articles (curated domains only, ranked by curated rank)
+    curated = [a for a in articles if a.get("domain") in CURATED_DOMAIN_RANKS]
+    top5 = sorted(curated, key=lambda a: CURATED_DOMAIN_RANKS.get(a["domain"], 999))[:5]
     if top5:
         links = "\n".join(
-            f"• <{a['url']}|{a['title']}> — {a.get('source_name', '')}"
+            f"• <{a['url']}|{a['title']}> — {a.get('domain', '')}"
             for a in top5 if a.get("title")
         )
         blocks.append({"type": "divider"})
