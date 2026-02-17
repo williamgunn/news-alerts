@@ -1,3 +1,4 @@
+import csv
 import os
 import html
 import sys
@@ -12,9 +13,31 @@ from google.genai import types
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from blocked_domains import build_domain_filter_sql
 
+# Curated domain rankings for top-story URL selection.
+_DOMAIN_RANKS_FILE = Path(__file__).resolve().parent.parent / "deduplicated_domains.csv"
+CURATED_DOMAIN_RANKS: dict[str, int] = {}
+if _DOMAIN_RANKS_FILE.exists():
+    with open(_DOMAIN_RANKS_FILE) as f:
+        for row in csv.DictReader(f):
+            CURATED_DOMAIN_RANKS[row["domain"]] = int(row["rank"])
+
 # --- Configuration ---
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
+
+def _build_curated_domain_sql():
+    """Build SQL fragments for filtering and ranking by curated domains."""
+    if not CURATED_DOMAIN_RANKS:
+        return "", "t2.tranco_rank ASC"
+    domains_list = ", ".join(f"'{d}'" for d in CURATED_DOMAIN_RANKS)
+    filter_clause = f"AND t2.domain IN ({domains_list})"
+    case_lines = "\n".join(
+        f"            WHEN t2.domain = '{d}' THEN {r}"
+        for d, r in sorted(CURATED_DOMAIN_RANKS.items(), key=lambda x: x[1])
+    )
+    rank_expr = f"CASE\n{case_lines}\n            ELSE 9999 END ASC"
+    return filter_clause, rank_expr
+
 
 def get_entity_metrics(bq_client, entity_config, days=1):
     """
@@ -49,6 +72,7 @@ def get_entity_metrics(bq_client, entity_config, days=1):
     # Join conditions into a single array-like selection to unnest later
     cases_sql = ", ".join(entity_conditions)
     domain_filter = build_domain_filter_sql()
+    curated_filter, curated_rank = _build_curated_domain_sql()
 
     query = f"""
     WITH raw_data AS (
@@ -156,16 +180,14 @@ def get_entity_metrics(bq_client, entity_config, days=1):
         SELECT t.entity,
                ARRAY_AGG(
                    STRUCT(t2.title, t2.url, t2.tone)
-                   ORDER BY 
-                     -- Deprioritize portals/aggregators so original news sources rank higher
-                     CASE WHEN REGEXP_CONTAINS(t2.domain, r'(^|\\.)(netscape\\.com|msn\\.com|yahoo\\.com|aol\\.com|news\\.google\\.com)$') THEN 1 ELSE 0 END ASC,
-                     t2.tranco_rank ASC 
+                   ORDER BY {curated_rank}
                    LIMIT 1
                ) as top_articles,
                t.source_count as top_story_source_count
         FROM top_story_per_entity t
         JOIN titled t2 ON t2.entity = t.entity AND t2.title_key = t.title_key
         WHERE t.rn = 1
+          {curated_filter}
         GROUP BY t.entity, t.source_count
     ),
     top_themes AS (
