@@ -294,10 +294,18 @@ def generate_daily_narrative(
             model="gemini-2.5-pro",
             contents=[DAILY_REPORT_SYSTEM, context],
             config=types.GenerateContentConfig(
-                max_output_tokens=2048,
+                max_output_tokens=16384,
                 temperature=0.3,
             ),
         )
+        # Warn if the model hit the token limit (thinking tokens count against budget)
+        candidate = response.candidates[0] if response.candidates else None
+        if candidate and str(candidate.finish_reason) in ("MAX_TOKENS", "FinishReason.MAX_TOKENS"):
+            print(
+                "WARNING: Gemini hit max_output_tokens — narrative may be truncated. "
+                f"Usage: {response.usage_metadata}",
+                file=sys.stderr,
+            )
         return response.text.strip()
     except Exception as exc:
         return f"Error generating narrative: {exc}"
