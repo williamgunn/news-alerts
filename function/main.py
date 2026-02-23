@@ -12,6 +12,7 @@ import datetime
 import json
 import os
 import re
+import tomllib
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -38,7 +39,34 @@ from scripts.news_analytics import batch_translate_titles, CURATED_DOMAIN_RANKS
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 REGION = os.environ.get("GCP_REGION", "us-central1")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
-KEYWORDS = [k.strip() for k in os.environ.get("TARGET_KEYWORDS", "").split(",") if k.strip()]
+def _load_keywords() -> list[str]:
+    """Load the union of all keywords from every profile's keywords file.
+
+    Profiles and keywords files are bundled alongside main.py in the deployed
+    zip (profiles/ and keywords/ directories). Falls back to the TARGET_KEYWORDS
+    environment variable if the profiles directory is absent (e.g. local runs
+    without the full project layout).
+    """
+    profiles_dir = _here / "profiles"
+    if not profiles_dir.exists():
+        return [k.strip() for k in os.environ.get("TARGET_KEYWORDS", "").split(",") if k.strip()]
+
+    keywords: set[str] = set()
+    for profile_path in sorted(profiles_dir.glob("*.toml")):
+        with open(profile_path, "rb") as f:
+            config = tomllib.load(f)
+        kw_file = _here / config.get("keywords_file", "")
+        if kw_file.exists():
+            for line in kw_file.read_text().splitlines():
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    keywords.add(line)
+
+    return sorted(keywords) if keywords else [
+        k.strip() for k in os.environ.get("TARGET_KEYWORDS", "").split(",") if k.strip()
+    ]
+
+KEYWORDS = _load_keywords()
 SPIKE_Z_THRESHOLD = 3.0
 SPIKE_MIN_VOLUME = 5
 

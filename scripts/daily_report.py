@@ -19,6 +19,7 @@ import datetime
 import html
 import os
 import sys
+import tomllib
 from collections import Counter
 from pathlib import Path
 
@@ -27,7 +28,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import news_analytics
 from scripts.news_analytics import CURATED_DOMAIN_RANKS
 from scripts.slack_notify import post_slack_blocks
-from scripts.battle_card import COMPETITOR_CONFIG
 
 from google.cloud import bigquery
 from google import genai
@@ -39,6 +39,47 @@ from google.genai import types
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
 REGION = os.environ.get("GCP_REGION", "us-central1")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
+
+# ---------------------------------------------------------------------------
+# Profile helpers
+# ---------------------------------------------------------------------------
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PROFILES_DIR = _PROJECT_ROOT / "profiles"
+
+
+def load_profile(name: str) -> tuple[list[str], dict]:
+    """Load a report profile by name.
+
+    Returns:
+        keywords: list of keyword strings to query from article_log
+        entity_config: dict mapping display name -> list of search terms,
+                       ready to pass to news_analytics.get_entity_metrics()
+    """
+    path = PROFILES_DIR / f"{name}.toml"
+    if not path.exists():
+        available = [p.stem for p in PROFILES_DIR.glob("*.toml")]
+        raise FileNotFoundError(
+            f"Profile '{name}' not found. Available profiles: {', '.join(sorted(available))}"
+        )
+    with open(path, "rb") as f:
+        config = tomllib.load(f)
+
+    keywords_file = _PROJECT_ROOT / config["keywords_file"]
+    if not keywords_file.exists():
+        raise FileNotFoundError(f"keywords_file '{keywords_file}' referenced in profile '{name}' not found.")
+    keywords = [
+        line.strip()
+        for line in keywords_file.read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    if not keywords:
+        raise ValueError(f"keywords_file '{keywords_file}' is empty.")
+
+    entity_config: dict[str, list[str]] = config.get("entities", {})
+
+    return keywords, entity_config
+
 
 # ---------------------------------------------------------------------------
 # SQL
@@ -536,16 +577,17 @@ def main():
         description="Generate a daily AI news report"
     )
     parser.add_argument(
+        "--profile",
+        type=str,
+        default="competitors",
+        help="Report profile name (default: 'competitors'). Loads keywords and "
+             "entity config from profiles/<name>.toml.",
+    )
+    parser.add_argument(
         "--date",
         type=str,
         default=None,
         help="Report date in YYYY-MM-DD (default: today UTC)",
-    )
-    parser.add_argument(
-        "--keywords",
-        type=str,
-        default="artificial intelligence",
-        help="Comma-separated keywords (default: 'artificial intelligence')",
     )
     parser.add_argument(
         "--output",
@@ -565,7 +607,8 @@ def main():
     else:
         report_date = datetime.datetime.now(datetime.timezone.utc).date()
 
-    keywords = [k.strip() for k in args.keywords.split(",") if k.strip()]
+    keywords, entity_config = load_profile(args.profile)
+    print(f"Profile: {args.profile} | Keywords: {keywords}", file=sys.stderr)
 
     bq_client = bigquery.Client(project=PROJECT_ID)
     gemini_client = None
@@ -609,9 +652,9 @@ def main():
         )
         full_report += report + "\n"
 
-        # Entity metrics (share of voice, tier 1 counts)
+        # Entity metrics (share of voice, tier 1 counts) using profile entity config
         print("  Fetching entity metrics...", file=sys.stderr)
-        entity_df = news_analytics.get_entity_metrics(bq_client, COMPETITOR_CONFIG, days=1)
+        entity_df = news_analytics.get_entity_metrics(bq_client, entity_config, days=1)
         if not entity_df.empty:
             entity_df = news_analytics.calculate_share_of_voice(entity_df)
 

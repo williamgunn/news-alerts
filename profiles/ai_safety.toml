@@ -1,0 +1,9 @@
+# Daily report profile: AI safety & governance organisations
+keywords_file = "keywords/ai_safety.txt"
+
+[entities]
+PauseAI                        = ["pauseai", "pause ai"]
+StopAI                         = ["stopai", "stop ai"]
+"Governance AI"                = ["governance ai", "ai governance institute"]
+"Center for AI Safety"         = ["center for ai safety", "cais"]
+"Center for AI and Digital Policy" = ["center for ai and digital policy", "caidp"]

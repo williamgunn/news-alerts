@@ -278,12 +278,20 @@ resource "null_resource" "function_build" {
     battle_card      = filemd5("${path.module}/../scripts/battle_card.py")
     scripts_init     = filemd5("${path.module}/../scripts/__init__.py")
     curated_domains  = filemd5("${path.module}/../deduplicated_domains.csv")
+    # Report profiles and keyword files — add a new entry here whenever a
+    # new profile or keywords file is added so Terraform redeploys the function.
+    profile_competitors = filemd5("${path.module}/../profiles/competitors.toml")
+    profile_ai_safety   = filemd5("${path.module}/../profiles/ai_safety.toml")
+    kw_competitors      = filemd5("${path.module}/../keywords/competitors.txt")
+    kw_ai_safety        = filemd5("${path.module}/../keywords/ai_safety.txt")
   }
 
   provisioner "local-exec" {
     command = <<-EOT
       rm -rf ${path.module}/.build/staging
       mkdir -p ${path.module}/.build/staging/scripts
+      mkdir -p ${path.module}/.build/staging/profiles
+      mkdir -p ${path.module}/.build/staging/keywords
       cp ${path.module}/../function/main.py ${path.module}/.build/staging/
       cp ${path.module}/../function/requirements.txt ${path.module}/.build/staging/
       cp ${path.module}/../blocked_domains.py ${path.module}/.build/staging/
@@ -293,6 +301,8 @@ resource "null_resource" "function_build" {
       cp ${path.module}/../scripts/daily_report.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/slack_notify.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/battle_card.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../profiles/*.toml ${path.module}/.build/staging/profiles/
+      cp ${path.module}/../keywords/*.txt ${path.module}/.build/staging/keywords/
     EOT
   }
 }

@@ -1,0 +1,9 @@
+# Daily report profile: AI competitors
+# Keywords are loaded from the file below (one per line).
+keywords_file = "keywords/competitors.txt"
+
+[entities]
+OpenAI     = ["openai", "chatgpt", "gpt-4", "gpt-4o", "gpt-5", "dall-e 3"]
+Anthropic  = ["anthropic", "claude 3", "claude 3.5", "claude 4", "claude opus", "claude sonnet", "claude haiku"]
+Google     = ["google deepmind", "google gemini", "gemini 1.5", "gemini 2", "gemini 3", "gemma", "imagen 3", "imagen 4", "veo"]
+xAI        = ["xai", "grok", "grok 2", "grok 3", "grok 4"]
