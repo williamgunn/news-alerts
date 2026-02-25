@@ -152,7 +152,7 @@ with_rank AS (
     AND t1.rank IS NULL
 )
 SELECT * FROM with_rank
-WHERE tranco_rank IS NOT NULL AND tranco_rank <= 1000
+WHERE tranco_rank IS NOT NULL AND tranco_rank <= 5000
 ORDER BY DATE DESC
 """
 
@@ -251,7 +251,6 @@ def ingest_articles(keyword: str):
     window_end_int = int(now_utc.strftime("%Y%m%d%H%M%S"))
 
     domain_filter = build_domain_filter_sql()
-    curated_domains = set(CURATED_DOMAIN_RANKS.keys())
 
     gdelt_sql = GDELT_INGEST_QUERY.format(
         partition_date=partition_date,
@@ -267,10 +266,6 @@ def ingest_articles(keyword: str):
 
     all_articles = []
     for row in bq_client.query(gdelt_sql).result():
-        # Filter to curated domains
-        if row.domain not in curated_domains:
-            continue
-
         date_str = str(row.DATE)
         published_at = datetime.datetime.strptime(date_str, "%Y%m%d%H%M%S").replace(
             tzinfo=datetime.timezone.utc

@@ -1,5 +1,6 @@
 # Daily report profile: AI safety & governance organisations
 keywords_file = "keywords/ai_safety.txt"
+tranco_rank_limit = 5000
 
 [entities]
 PauseAI                        = ["pauseai", "pause ai"]

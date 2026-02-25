@@ -1,6 +1,7 @@
 # Daily report profile: AI competitors
 # Keywords are loaded from the file below (one per line).
 keywords_file = "keywords/competitors.txt"
+tranco_rank_limit = 5000
 
 [entities]
 OpenAI     = ["openai", "chatgpt", "gpt-4", "gpt-4o", "gpt-5", "dall-e 3"]
