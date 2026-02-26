@@ -26,10 +26,10 @@ GDELT (gdelt-bq.gdeltv2.gkg_partitioned)
 
 ## Key Design Decisions
 
-### Domain filtering (blocked_domains.py)
-Single canonical blocklist used by all three pipelines. Add domains here to
-exclude finance-spam / syndication noise globally. The helper
-`build_domain_filter_sql()` generates a SQL AND clause for BigQuery.
+### URL filtering (blocked_domains.py)
+Single canonical blocklist used by all three pipelines. Entries can be full
+domains or URL path prefixes (e.g. `forbes.com/councils`). The helper
+`build_blocked_url_filter_sql()` generates a SQL AND clause for BigQuery.
 
 ### Entity context disambiguation (news_analytics.py)
 Ambiguous terms (gemma, veo, grok, claude, etc.) require a strict AI context

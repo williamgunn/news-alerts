@@ -2,7 +2,7 @@
 # Used by: function/main.py (spike detection), scripts/daily_report.py,
 #          scripts/news_analytics.py (battle cards).
 
-BLOCKED_DOMAINS = [
+BLOCKED_URLS = [
     "finance.yahoo.com",
     "fool.com",
     "tickerreport.com",
@@ -23,16 +23,16 @@ BLOCKED_DOMAINS = [
 ]
 
 
-def build_domain_filter_sql():
+def build_blocked_url_filter_sql():
     """Return a SQL AND clause that excludes all blocked domains.
 
     Suitable for inserting into a BigQuery WHERE clause, e.g.:
         WHERE _PARTITIONTIME = ...
           {domain_filter}
     """
-    if not BLOCKED_DOMAINS:
+    if not BLOCKED_URLS:
         return ""
     conditions = " AND ".join(
-        f"DocumentIdentifier NOT LIKE '%{d}%'" for d in BLOCKED_DOMAINS
+        f"DocumentIdentifier NOT LIKE '%{d}%'" for d in BLOCKED_URLS
     )
     return f"AND {conditions}"

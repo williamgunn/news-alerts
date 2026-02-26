@@ -31,7 +31,7 @@ from google.genai import types
 _here = Path(__file__).resolve().parent
 sys.path.insert(0, str(_here))
 sys.path.insert(0, str(_here.parent))
-from blocked_domains import build_domain_filter_sql
+from blocked_domains import build_blocked_url_filter_sql
 from scripts.news_analytics import batch_translate_titles, CURATED_DOMAIN_RANKS
 
 # ---------------------------------------------------------------------------
@@ -254,7 +254,7 @@ def ingest_articles(keyword: str):
     window_start_int = int(window_start.strftime("%Y%m%d%H%M%S"))
     window_end_int = int(now_utc.strftime("%Y%m%d%H%M%S"))
 
-    domain_filter = build_domain_filter_sql()
+    domain_filter = build_blocked_url_filter_sql()
 
     gdelt_sql = GDELT_INGEST_QUERY.format(
         partition_date=partition_date,

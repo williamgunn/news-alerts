@@ -25,7 +25,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from blocked_domains import build_domain_filter_sql
+from blocked_domains import build_blocked_url_filter_sql
 from scripts.news_analytics import CURATED_DOMAIN_RANKS
 
 from google.cloud import bigquery, secretmanager
@@ -153,7 +153,7 @@ def backfill_keyword_day(
         escaped = re.escape(keyword)
         keyword_regex = rf"\b({escaped})\b"
 
-    domain_filter = build_domain_filter_sql()
+    domain_filter = build_blocked_url_filter_sql()
     curated_domains = set(CURATED_DOMAIN_RANKS.keys())
 
     sql = GDELT_DAY_QUERY.format(
