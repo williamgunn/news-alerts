@@ -605,6 +605,18 @@ def _handle_spike(
     else:
         print(f"Slack alert sent for '{keyword}'")
 
+    # Signal-pasteable version
+    source_lines = "\n".join(
+        f"• {a['title']} — {a['domain']}\n  {a['url']}" for a in articles[:5]
+    )
+    signal_msg = (
+        f"🚨 *Spike Detected: {keyword}*\n\n"
+        f"*Volume:* {volume} articles   *Z-Score:* {z_score:.2f}\n\n"
+        f"{summary}\n\n"
+        f"📰 *Sources:*\n{source_lines}"
+    )
+    print(f"--- Signal message ---\n{signal_msg}\n--- end ---")
+
 
 # ---------------------------------------------------------------------------
 # Daily Report Dispatch

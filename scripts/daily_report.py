@@ -363,101 +363,45 @@ def format_report(
     narrative: str,
     articles: list[dict],
 ) -> str:
-    """Format the final report as a human-readable string.
+    """Format the daily report as a Signal-pasteable message.
     Articles should be pre-sorted by curated domain rank."""
     lines = []
-    lines.append(f"=== DAILY AI NEWS REPORT -- {report_date.isoformat()} ===")
-    lines.append(
-        f"Keyword: {keyword} | Articles: {aggregates['total_articles']}"
-    )
+
+    lines.append(f"📰 *Daily AI News — {report_date.isoformat()}*")
+    lines.append(f"{keyword}  |  {aggregates['total_articles']} articles")
     lines.append("")
 
-    lines.append("NARRATIVE SUMMARY")
     lines.append(narrative)
     lines.append("")
 
-    lines.append("TOP ENTITIES")
+    # Top stories
+    top = [a for a in articles[:7] if a.get("title") and a.get("url")]
+    if top:
+        lines.append("*Top Stories*")
+        for i, a in enumerate(top, 1):
+            lines.append(f"{i}. {a['title']} — {a.get('domain', '')}")
+            lines.append(f"   {a['url']}")
+        lines.append("")
+
+    # People & orgs
     if aggregates["top_persons"]:
-        lines.append(
-            "  Persons: "
-            + ", ".join(
-                f"{name} ({c})" for name, c in aggregates["top_persons"]
-            )
-        )
+        names = ", ".join(f"{n} ({c})" for n, c in aggregates["top_persons"][:5])
+        lines.append(f"*People:* {names}")
     if aggregates["top_orgs"]:
-        lines.append(
-            "  Organizations: "
-            + ", ".join(
-                f"{name} ({c})" for name, c in aggregates["top_orgs"]
-            )
-        )
-    lines.append("")
-
-    lines.append("TOP THEMES")
-    if aggregates["top_themes"]:
-        for code, count in aggregates["top_themes"]:
-            lines.append(f"  {code} ({count})")
-    lines.append("")
-
-    lines.append("TOP LOCATIONS")
-    if aggregates["top_locations"]:
-        lines.append(
-            "  "
-            + ", ".join(
-                f"{name} ({c})" for name, c in aggregates["top_locations"]
-            )
-        )
-    lines.append("")
+        orgs = ", ".join(f"{n} ({c})" for n, c in aggregates["top_orgs"][:5])
+        lines.append(f"*Organizations:* {orgs}")
 
     # Tone
-    lines.append("TONE")
     avg = aggregates["avg_tone"]
     if avg > 1:
-        label = "positive"
+        tone_label = "positive"
     elif avg < -1:
-        label = "negative"
+        tone_label = "negative"
     elif avg < 0:
-        label = "slightly negative"
+        tone_label = "slightly negative"
     else:
-        label = "slightly positive"
-    lines.append(f"  Average: {avg:.1f} ({label})")
-    if aggregates["most_positive"]:
-        mp = aggregates["most_positive"]
-        lines.append(
-            f"  Most positive: {mp['title']} (+{mp['tone_score']:.1f})"
-        )
-    if aggregates["most_negative"]:
-        mn = aggregates["most_negative"]
-        lines.append(
-            f"  Most negative: {mn['title']} ({mn['tone_score']:.1f})"
-        )
-    lines.append("")
-
-    # Top sources
-    lines.append("TOP SOURCES (by article count)")
-    if aggregates["top_sources"]:
-        lines.append(
-            "  "
-            + ", ".join(
-                f"{name} ({c})" for name, c in aggregates["top_sources"]
-            )
-        )
-    lines.append("")
-
-    # Top articles (by curated domain rank)
-    lines.append("TOP ARTICLES")
-    for i, article in enumerate(articles[:10], 1):
-        tone_str = (
-            f"{article['tone_score']:+.1f}"
-            if "tone_score" in article
-            else "N/A"
-        )
-        lines.append(
-            f"  {i}. {article['title']} -- {article['domain']} "
-            f"-- tone: {tone_str}"
-        )
-        lines.append(f"     {article['url']}")
-    lines.append("")
+        tone_label = "slightly positive"
+    lines.append(f"*Tone:* {avg:+.1f} ({tone_label})")
 
     return "\n".join(lines)
 
