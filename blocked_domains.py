@@ -19,6 +19,7 @@ BLOCKED_DOMAINS = [
     "aol.com",
     "prnewswire.com",
     "digg.com",
+    "forbes.com/councils",
 ]
 
 
