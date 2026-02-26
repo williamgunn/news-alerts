@@ -17,6 +17,8 @@ BLOCKED_DOMAINS = [
     "zacks.com",
     "gurufocus.com",
     "aol.com",
+    "prnewswire.com",
+    "digg.com",
 ]
 
 
