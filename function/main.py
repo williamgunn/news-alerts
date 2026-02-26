@@ -318,6 +318,15 @@ def ingest_articles(keyword: str):
         finally:
             _translate_exec.shutdown(wait=False)
 
+    # Warm up Exa client in the main thread — Secret Manager gRPC hangs when
+    # called from a background thread, so we ensure _exa_client is initialized
+    # here before the executor runs.
+    try:
+        _get_exa()
+        print("Exa client ready (main thread)")
+    except Exception as exc:
+        print(f"Exa client init failed: {exc}")
+
     # Fetch full text from Exa
     exa_texts = _fetch_exa_texts(new_articles)
 
