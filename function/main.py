@@ -7,6 +7,7 @@ Daily at 5 PM PT: generate narrative report from article_log and post to Slack.
 """
 
 import base64
+import concurrent.futures
 import csv
 import datetime
 import json
@@ -299,14 +300,23 @@ def ingest_articles(keyword: str):
 
     print(f"[{keyword}] {len(new_articles)} new curated articles to ingest")
 
-    # Translate non-English titles
+    # Translate non-English titles (with timeout to avoid hanging)
     non_english = [a for a in new_articles if a["srclc"] is not None and a.get("title")]
     if non_english:
         gemini_client = _get_gemini_client()
         raw_titles = [a["title"] for a in non_english]
-        translated = batch_translate_titles(gemini_client, raw_titles)
-        for a, t in zip(non_english, translated):
-            a["title"] = t
+        _translate_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        try:
+            _translate_future = _translate_exec.submit(batch_translate_titles, gemini_client, raw_titles)
+            translated = _translate_future.result(timeout=60)
+            for a, t in zip(non_english, translated):
+                a["title"] = t
+        except concurrent.futures.TimeoutError:
+            print("Translation timeout after 60s (non-fatal), keeping original titles")
+        except Exception as exc:
+            print(f"Translation error (non-fatal): {exc}")
+        finally:
+            _translate_exec.shutdown(wait=False)
 
     # Fetch full text from Exa
     exa_texts = _fetch_exa_texts(new_articles)
@@ -329,7 +339,11 @@ def _get_existing_urls(keyword: str) -> set[str]:
 
 
 def _fetch_exa_texts(articles: list[dict]) -> dict[str, str]:
-    """Fetch full article text from Exa in 50-URL batches."""
+    """Fetch full article text from Exa in 50-URL batches.
+
+    Each batch runs in a thread so we can apply a hard timeout — exa_py uses
+    requests.post with no timeout and will block forever if the API hangs.
+    """
     urls = [a["url"] for a in articles]
     if not urls:
         return {}
@@ -338,13 +352,19 @@ def _fetch_exa_texts(articles: list[dict]) -> dict[str, str]:
     chunk_size = 50
     for i in range(0, len(urls), chunk_size):
         chunk = urls[i:i + chunk_size]
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            response = _get_exa().get_contents(chunk, text=True)
+            future = executor.submit(lambda c=chunk: _get_exa().get_contents(c, text=True))
+            response = future.result(timeout=60)
             for r in response.results:
                 if r.text:
                     texts[r.url] = r.text
+        except concurrent.futures.TimeoutError:
+            print(f"Exa timeout for batch {i//chunk_size + 1} (non-fatal), skipping")
         except Exception as exc:
             print(f"Exa API error (non-fatal): {exc}")
+        finally:
+            executor.shutdown(wait=False)
 
     print(f"Exa: fetched text for {len(texts)}/{len(urls)} articles")
     return texts
