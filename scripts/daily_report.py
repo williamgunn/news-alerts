@@ -559,94 +559,99 @@ def main():
     if not args.skip_gemini:
         gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
 
-    full_report = ""
+    # Collect and deduplicate articles across all keywords
+    seen_urls: set[str] = set()
+    all_articles: list[dict] = []
     for keyword in keywords:
-        print(f"Processing keyword: {keyword}...", file=sys.stderr)
+        print(f"  Loading articles for '{keyword}'...", file=sys.stderr)
+        for a in load_articles_from_log(bq_client, keyword, report_date):
+            if a["url"] not in seen_urls:
+                seen_urls.add(a["url"])
+                all_articles.append(a)
 
-        articles = load_articles_from_log(bq_client, keyword, report_date)
+    if not all_articles:
+        print(f"No articles found for profile '{args.profile}' on {report_date}", file=sys.stderr)
+        return
 
-        if not articles:
-            print(
-                f"  No articles found for '{keyword}' on {report_date}",
-                file=sys.stderr,
-            )
-            continue
+    with_text = sum(1 for a in all_articles if a.get("exa_text"))
+    print(
+        f"Found {len(all_articles)} unique articles ({with_text} with full text)",
+        file=sys.stderr,
+    )
 
-        with_text = sum(1 for a in articles if a.get("exa_text"))
-        print(
-            f"  Found {len(articles)} articles ({with_text} with full text)",
-            file=sys.stderr,
+    ranked_articles = _rank_articles(all_articles)
+    aggregates = aggregate_data(all_articles)
+
+    if args.skip_gemini:
+        narrative = "(Gemini narrative skipped)"
+    else:
+        print("  Generating Gemini narrative...", file=sys.stderr)
+        narrative = generate_daily_narrative(
+            gemini_client, args.profile, aggregates, ranked_articles
         )
 
-        # Rank by curated domain for Gemini context and top stories
-        ranked_articles = _rank_articles(articles)
+    report = format_report(report_date, args.profile, aggregates, narrative, ranked_articles)
 
-        aggregates = aggregate_data(articles)
+    # Entity metrics (share of voice, tier 1 counts) using profile entity config
+    print("  Fetching entity metrics...", file=sys.stderr)
+    entity_df = news_analytics.get_entity_metrics(bq_client, entity_config, days=1)
+    if not entity_df.empty:
+        entity_df = news_analytics.calculate_share_of_voice(entity_df)
 
-        if args.skip_gemini:
-            narrative = "(Gemini narrative skipped)"
-        else:
-            print("  Generating Gemini narrative...", file=sys.stderr)
-            narrative = generate_daily_narrative(
-                gemini_client, keyword, aggregates, ranked_articles
-            )
-
-        report = format_report(
-            report_date, keyword, aggregates, narrative, ranked_articles
-        )
-        full_report += report + "\n"
-
-        # Entity metrics (share of voice, tier 1 counts) using profile entity config
-        print("  Fetching entity metrics...", file=sys.stderr)
-        entity_df = news_analytics.get_entity_metrics(bq_client, entity_config, days=1)
-        if not entity_df.empty:
-            entity_df = news_analytics.calculate_share_of_voice(entity_df)
-
-        # Send Slack notification
-        print("  Sending Slack notification...", file=sys.stderr)
-        send_daily_report_slack(
-            report_date, keyword, aggregates, narrative, ranked_articles, entity_df
-        )
+    # Send one Slack notification for the whole profile
+    print("  Sending Slack notification...", file=sys.stderr)
+    send_daily_report_slack(
+        report_date, args.profile, aggregates, narrative, ranked_articles, entity_df
+    )
 
     if args.output:
         with open(args.output, "w") as f:
-            f.write(full_report)
+            f.write(report)
         print(f"Report saved to {args.output}", file=sys.stderr)
     else:
-        print(full_report)
+        print(report)
 
 
 def run_cloud_report():
     """Entry point for Cloud Function invocation (no CLI args).
-    Reports on today's articles."""
+    Reports on today's articles for the competitors profile."""
     report_date = datetime.datetime.now(datetime.timezone.utc).date()
-    keyword = "artificial intelligence"
+    profile_name = "competitors"
 
     bq_client = bigquery.Client(project=PROJECT_ID)
     gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
 
-    articles = load_articles_from_log(bq_client, keyword, report_date)
-    if not articles:
-        print(f"No articles found for '{keyword}' on {report_date}")
+    keywords, entity_config = load_profile(profile_name)
+
+    # Collect and deduplicate articles across all keywords
+    seen_urls: set[str] = set()
+    all_articles: list[dict] = []
+    for keyword in keywords:
+        for a in load_articles_from_log(bq_client, keyword, report_date):
+            if a["url"] not in seen_urls:
+                seen_urls.add(a["url"])
+                all_articles.append(a)
+
+    if not all_articles:
+        print(f"No articles found for profile '{profile_name}' on {report_date}")
         return
 
-    ranked_articles = _rank_articles(articles)
-    aggregates = aggregate_data(articles)
+    ranked_articles = _rank_articles(all_articles)
+    aggregates = aggregate_data(all_articles)
 
-    print(f"Generating daily report: {len(articles)} articles, "
-          f"{sum(1 for a in articles if a.get('exa_text'))} with text")
+    print(f"Generating daily report: {len(all_articles)} unique articles, "
+          f"{sum(1 for a in all_articles if a.get('exa_text'))} with text")
 
     narrative = generate_daily_narrative(
-        gemini_client, keyword, aggregates, ranked_articles
+        gemini_client, profile_name, aggregates, ranked_articles
     )
 
-    # Entity metrics
-    entity_df = news_analytics.get_entity_metrics(bq_client, COMPETITOR_CONFIG, days=1)
+    entity_df = news_analytics.get_entity_metrics(bq_client, entity_config, days=1)
     if not entity_df.empty:
         entity_df = news_analytics.calculate_share_of_voice(entity_df)
 
     send_daily_report_slack(
-        report_date, keyword, aggregates, narrative, ranked_articles, entity_df
+        report_date, profile_name, aggregates, narrative, ranked_articles, entity_df
     )
     print("Daily report sent to Slack.")
 
