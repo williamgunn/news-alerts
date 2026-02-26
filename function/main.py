@@ -107,7 +107,10 @@ _exa_client = None
 def _get_exa() -> Exa:
     global _exa_client
     if _exa_client is None:
-        _exa_client = Exa(_get_secret("exa_api_key"))
+        # Prefer env var (mounted as Cloud Run secret) to avoid Secret Manager
+        # gRPC calls from background threads, which hang indefinitely.
+        api_key = os.environ.get("EXA_API_KEY") or _get_secret("exa_api_key")
+        _exa_client = Exa(api_key)
     return _exa_client
 
 
@@ -317,15 +320,6 @@ def ingest_articles(keyword: str):
             print(f"Translation error (non-fatal): {exc}")
         finally:
             _translate_exec.shutdown(wait=False)
-
-    # Warm up Exa client in the main thread — Secret Manager gRPC hangs when
-    # called from a background thread, so we ensure _exa_client is initialized
-    # here before the executor runs.
-    try:
-        _get_exa()
-        print("Exa client ready (main thread)")
-    except Exception as exc:
-        print(f"Exa client init failed: {exc}")
 
     # Fetch full text from Exa
     exa_texts = _fetch_exa_texts(new_articles)

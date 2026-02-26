@@ -361,6 +361,13 @@ resource "google_cloudfunctions2_function" "news_alerts" {
       GOOGLE_CLOUD_PROJECT = var.project_id
       GOOGLE_CLOUD_LOCATION = var.region
     }
+
+    secret_environment_variables {
+      key        = "EXA_API_KEY"
+      project_id = var.project_id
+      secret     = google_secret_manager_secret.exa_api_key.secret_id
+      version    = "latest"
+    }
   }
 
   event_trigger {
