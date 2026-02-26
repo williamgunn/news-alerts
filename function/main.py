@@ -352,17 +352,27 @@ def _fetch_exa_texts(articles: list[dict]) -> dict[str, str]:
     chunk_size = 50
     for i in range(0, len(urls), chunk_size):
         chunk = urls[i:i + chunk_size]
+        batch_num = i // chunk_size + 1
+
+        def _exa_call(c, b=batch_num):
+            print(f"Exa batch {b}: step 1 — fetching API key from Secret Manager")
+            client = _get_exa()
+            print(f"Exa batch {b}: step 2 — client ready, calling get_contents for {len(c)} URLs")
+            result = client.get_contents(c, text=True)
+            print(f"Exa batch {b}: step 3 — get_contents returned {len(result.results)} results")
+            return result
+
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
-            future = executor.submit(lambda c=chunk: _get_exa().get_contents(c, text=True))
+            future = executor.submit(_exa_call, chunk)
             response = future.result(timeout=60)
             for r in response.results:
                 if r.text:
                     texts[r.url] = r.text
         except concurrent.futures.TimeoutError:
-            print(f"Exa timeout for batch {i//chunk_size + 1} (non-fatal), skipping")
+            print(f"Exa batch {batch_num}: TIMEOUT after 60s — last step logged above")
         except Exception as exc:
-            print(f"Exa API error (non-fatal): {exc}")
+            print(f"Exa batch {batch_num}: ERROR — {exc}")
         finally:
             executor.shutdown(wait=False)
 
