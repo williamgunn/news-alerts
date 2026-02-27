@@ -243,9 +243,15 @@ def main(cloud_event):
     if mode == "daily_report":
         _run_daily_report()
     else:
+        # Ingest once per broad keyword (typically just "artificial intelligence")
         for keyword in KEYWORDS:
             ingest_articles(keyword)
-            check_spike(keyword)
+
+        # Spike detection: broad keyword checks + topic-specific checks.
+        # Topics are independent of ingestion keywords — they come from
+        # Gemini classification stored in the topics column.
+        for check in sorted(set(KEYWORDS) | set(SPIKE_TOPICS)):
+            check_spike(check)
 
 
 # ---------------------------------------------------------------------------
