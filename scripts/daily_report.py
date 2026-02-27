@@ -77,8 +77,9 @@ def load_profile(name: str) -> tuple[list[str], dict]:
         raise ValueError(f"keywords_file '{keywords_file}' is empty.")
 
     entity_config: dict[str, list[str]] = config.get("entities", {})
+    context_regex: str | None = config.get("context_regex")
 
-    return keywords, entity_config
+    return keywords, entity_config, context_regex
 
 
 # ---------------------------------------------------------------------------
@@ -529,7 +530,7 @@ def run_report_for_profile(
 
     Returns the formatted report string (for CLI output / file writing).
     """
-    keywords, entity_config = load_profile(profile_name)
+    keywords, entity_config, context_filter = load_profile(profile_name)
     print(f"[{profile_name}] keywords: {keywords}")
 
     # Fetch and deduplicate articles across all profile keywords
@@ -560,7 +561,7 @@ def run_report_for_profile(
         )
 
     print(f"[{profile_name}] Fetching entity metrics...")
-    entity_df = news_analytics.get_entity_metrics(bq_client, entity_config, days=1)
+    entity_df = news_analytics.get_entity_metrics(bq_client, entity_config, days=1, context_filter=context_filter)
     if not entity_df.empty:
         entity_df = news_analytics.calculate_share_of_voice(entity_df)
 

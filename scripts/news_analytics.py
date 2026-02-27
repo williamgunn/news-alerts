@@ -39,16 +39,20 @@ def _build_curated_domain_sql():
     return filter_clause, rank_expr
 
 
-def get_entity_metrics(bq_client, entity_config, days=1):
+def get_entity_metrics(bq_client, entity_config, days=1, context_filter=None):
     """
     Fetches metrics for entities defined in entity_config.
     entity_config: dict { 'DisplayName': ['term1', 'term2', ...], ... }
+    context_filter: optional regex string; when set, every entity match must also
+                    co-occur with this pattern in the title or URL. Use to suppress
+                    false positives for terms that are ambiguous outside the profile's
+                    topic area (e.g. "stop ai" in Italian, "cais" in Portuguese).
     """
     entity_conditions = []
-    
+
     # Context terms to validate ambiguous matches (strict — avoid celebrity/finance noise)
-    context_regex = r"(artificial intelligence|machine learning|deep learning|llm|generative ai|neural network|chatbot|openai|anthropic|google deepmind|large language model)"
-    
+    _ai_context_regex = r"(artificial intelligence|machine learning|deep learning|llm|generative ai|neural network|chatbot|openai|anthropic|google deepmind|large language model)"
+
     for display_name, terms in entity_config.items():
         term_conditions = []
         for term in terms:
@@ -57,10 +61,13 @@ def get_entity_metrics(bq_client, entity_config, days=1):
             # We explicitly check PAGE_TITLE to avoid matching PAGE_LINKS in Extras
             title_expr = "LOWER(COALESCE(REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'), ''))"
             base_check = f"(REGEXP_CONTAINS({title_expr}, r'\\b{safe_term}\\b') OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'\\b{safe_term}\\b'))"
-            
-            # Context check for ambiguous terms
+
+            # Context disambiguation: hardcoded AI terms take priority, then profile-level filter
             if safe_term in ['gemini', 'claude', 'grok', 'gemma', 'veo', 'codex', 'sora']:
-                context_check = f"(REGEXP_CONTAINS({title_expr}, r'{context_regex}') OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'{context_regex}'))"
+                context_check = f"(REGEXP_CONTAINS({title_expr}, r'{_ai_context_regex}') OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'{_ai_context_regex}'))"
+                term_conditions.append(f"({base_check} AND {context_check})")
+            elif context_filter:
+                context_check = f"(REGEXP_CONTAINS({title_expr}, r'{context_filter}') OR REGEXP_CONTAINS(LOWER(DocumentIdentifier), r'{context_filter}'))"
                 term_conditions.append(f"({base_check} AND {context_check})")
             else:
                 term_conditions.append(base_check)

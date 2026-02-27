@@ -2,6 +2,10 @@
 keywords_file = "keywords/ai_safety.txt"
 tranco_rank_limit = 5000
 
+# Required context: suppress false positives for terms that are ambiguous outside
+# the AI domain (e.g. "stop ai" in Italian, "cais" in Portuguese).
+context_regex = "(artificial intelligence|machine learning|ai safety|ai policy|language model|llm|chatbot|openai|anthropic|deepmind|generative ai|neural network)"
+
 [entities]
 PauseAI                        = ["pauseai", "pause ai"]
 StopAI                         = ["stopai", "stop ai"]
