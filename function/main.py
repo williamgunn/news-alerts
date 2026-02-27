@@ -220,6 +220,17 @@ ORDER BY discovered_at DESC
 LIMIT 10
 """
 
+SPIKE_HOURLY_QUERY = """
+SELECT
+  TIMESTAMP_TRUNC(discovered_at, HOUR) AS hour_ts,
+  COUNT(DISTINCT url) AS article_count
+FROM `{project}.{dataset}.{table}`
+WHERE (keyword = @keyword OR @keyword IN UNNEST(topics))
+  AND discovered_at >= @window_start
+  AND discovered_at < @window_end
+GROUP BY hour_ts
+"""
+
 
 # ---------------------------------------------------------------------------
 # Entry point
@@ -599,6 +610,16 @@ def check_spike(keyword: str):
         _handle_spike(keyword, current_count, z_score, hour_start, hour_end)
 
 
+def _sparkline(values: list[int]) -> str:
+    """Return an 8-level block-character sparkline for a list of counts.
+    The highest value always maps to █ so the spike is always visually obvious."""
+    bars = "▁▂▃▄▅▆▇█"
+    max_val = max(values) if values else 0
+    if max_val == 0:
+        return "▁" * len(values)
+    return "".join(bars[round(v / max_val * 7)] for v in values)
+
+
 def _handle_spike(
     keyword: str,
     volume: int,
@@ -677,10 +698,37 @@ def _handle_spike(
         print(f"Gemini error: {exc}")
         summary = f"Error generating summary for {keyword}."
 
+    # Build sparkline from last 12 hourly counts
+    spark = ""
+    try:
+        spark_start = hour_end - datetime.timedelta(hours=12)
+        spark_sql = SPIKE_HOURLY_QUERY.format(
+            project=PROJECT_ID, dataset=DATASET_ID, table=ARTICLE_LOG_TABLE
+        )
+        spark_config = bigquery.QueryJobConfig(
+            query_parameters=[
+                bigquery.ScalarQueryParameter("keyword", "STRING", keyword),
+                bigquery.ScalarQueryParameter("window_start", "TIMESTAMP", spark_start),
+                bigquery.ScalarQueryParameter("window_end", "TIMESTAMP", hour_end),
+            ]
+        )
+        hourly = {
+            row.hour_ts.astimezone(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0): row.article_count
+            for row in bq_client.query(spark_sql, job_config=spark_config).result()
+        }
+        slots = [
+            (hour_end - datetime.timedelta(hours=i)).replace(minute=0, second=0, microsecond=0)
+            for i in range(11, -1, -1)
+        ]
+        spark = _sparkline([hourly.get(slot, 0) for slot in slots])
+    except Exception as exc:
+        print(f"Sparkline fetch error (non-fatal): {exc}")
+
     # Send Slack alert
     source_links = "\n".join(
         f"• <{a['url']}|{a['title']}>" for a in articles[:5]
     )
+    vol_line = f"*Volume:* {volume}   {spark}   *Z-Score:* {z_score:.2f}" if spark else f"*Volume:* {volume} articles   *Z-Score:* {z_score:.2f}"
     slack_url = _get_secret("slack_webhook_url")
     payload = {
         "blocks": [
@@ -693,10 +741,7 @@ def _handle_spike(
             },
             {
                 "type": "section",
-                "fields": [
-                    {"type": "mrkdwn", "text": f"*Volume:* {volume} articles"},
-                    {"type": "mrkdwn", "text": f"*Z-Score:* {z_score:.2f}"},
-                ],
+                "text": {"type": "mrkdwn", "text": vol_line},
             },
             {
                 "type": "section",
@@ -720,7 +765,7 @@ def _handle_spike(
     )
     signal_msg = (
         f"🚨 *Spike Detected: {keyword}*\n\n"
-        f"*Volume:* {volume} articles   *Z-Score:* {z_score:.2f}\n\n"
+        f"{vol_line}\n\n"
         f"{summary}\n\n"
         f"📰 *Sources:*\n{source_lines}"
     )
