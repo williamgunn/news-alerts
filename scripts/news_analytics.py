@@ -214,14 +214,6 @@ def get_entity_metrics(bq_client, entity_config, days=1):
     
     return bq_client.query(query).to_dataframe()
 
-def format_top_articles(articles_list):
-    """Format list of article structs into a readable string."""
-    if not articles_list:
-        return ""
-    # Filter out None titles
-    valid = [a for a in articles_list if a['title']]
-    return "\\n".join([f"- {a['title'][:50]}... (Tone: {a['tone']:.1f})" for a in valid])
-
 def calculate_share_of_voice(df):
     """Adds a 'share_of_voice' column to the DataFrame."""
     if df.empty:
@@ -245,32 +237,6 @@ def calculate_sentiment_gap(df, baseline_entity=None):
         
     df['sentiment_gap'] = df['avg_tone'] - base_score
     return df
-
-def translate_title_if_needed(client: genai.Client, title: str):
-    """
-    Uses Gemini to translate a title to English if it appears to be non-English.
-    Simple heuristic: if > 20% of chars are non-ASCII, translate.
-    """
-    if not title:
-        return title
-        
-    # First, decode HTML entities (e.g. &#xBF; -> ¿, &#x9A6C; -> Chinese char)
-    decoded_title = html.unescape(title)
-        
-    non_ascii = sum(1 for c in decoded_title if ord(c) > 127)
-    
-    # If more than 10% are non-ASCII, assume foreign language
-    if non_ascii / len(decoded_title) < 0.1:
-        return decoded_title
-        
-    try:
-        response = client.models.generate_content(
-            model="gemini-2.5-pro",
-            contents=f"Translate the following news headline to English. Return ONLY the translation, nothing else.\n\nHeadline: {decoded_title}"
-        )
-        return response.text.strip()
-    except Exception:
-        return decoded_title
 
 def _needs_translation(title: str) -> bool:
     """Return True if the title appears non-English (>10% non-ASCII chars)."""

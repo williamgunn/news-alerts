@@ -8,14 +8,12 @@ Daily at 5 PM PT: generate narrative report from article_log and post to Slack.
 
 import base64
 import concurrent.futures
-import csv
 import datetime
 import json
 import os
 import re
 import tomllib
 from pathlib import Path
-from urllib.parse import urlparse
 
 import sys
 

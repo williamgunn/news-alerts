@@ -32,11 +32,6 @@ variable "bigquery_dataset_id" {
   default     = "news_alerts"
 }
 
-variable "history_table_id" {
-  description = "BigQuery table ID for keyword history"
-  type        = string
-  default     = "keyword_history_15min"
-}
 
 variable "slack_webhook_url" {
   description = "Slack Incoming Webhook URL"

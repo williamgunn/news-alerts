@@ -71,37 +71,6 @@ resource "google_bigquery_dataset" "news_alerts" {
   location   = "US"
 }
 
-resource "google_bigquery_table" "keyword_history" {
-  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
-  table_id            = var.history_table_id
-  deletion_protection = false
-
-  time_partitioning {
-    type  = "DAY"
-    field = "event_timestamp"
-  }
-
-  schema = jsonencode([
-    {
-      name = "event_timestamp"
-      type = "TIMESTAMP"
-      mode = "REQUIRED"
-      description = "Start time of 15-min window (UTC)"
-    },
-    {
-      name = "keyword"
-      type = "STRING"
-      mode = "REQUIRED"
-      description = "The keyword tracked"
-    },
-    {
-      name = "article_count"
-      type = "FLOAT64"
-      mode = "REQUIRED"
-      description = "Weighted article volume for this window"
-    }
-  ])
-}
 
 resource "google_bigquery_table" "article_log" {
   dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
@@ -203,6 +172,12 @@ resource "google_bigquery_table" "article_log" {
       type        = "STRING"
       mode        = "NULLABLE"
       description = "V2Locations from GDELT"
+    },
+    {
+      name        = "topics"
+      type        = "STRING"
+      mode        = "REPEATED"
+      description = "Gemini-classified topic labels (e.g. ai safety, ai policy)"
     }
   ])
 }
@@ -354,8 +329,7 @@ resource "google_cloudfunctions2_function" "news_alerts" {
       GCP_PROJECT_ID     = var.project_id
       GCP_REGION         = var.region
       BIGQUERY_DATASET_ID = var.bigquery_dataset_id
-      HISTORY_TABLE_ID   = var.history_table_id
-      TARGET_KEYWORDS    = var.target_keywords
+TARGET_KEYWORDS    = var.target_keywords
       Z_SCORE_THRESHOLD  = tostring(var.z_score_threshold)
       # Standard Google Cloud environment variables for Vertex AI
       GOOGLE_CLOUD_PROJECT = var.project_id
