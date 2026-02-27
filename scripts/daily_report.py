@@ -573,23 +573,6 @@ def run_report_for_profile(
 
 
 # ---------------------------------------------------------------------------
-# Cloud Function entry point
-# ---------------------------------------------------------------------------
-
-def run_cloud_report():
-    """Run the daily report for every profile. Called by the Cloud Function."""
-    report_date = datetime.datetime.now(datetime.timezone.utc).date()
-    bq_client = bigquery.Client(project=PROJECT_ID)
-    gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
-
-    profiles = sorted(p.stem for p in PROFILES_DIR.glob("*.toml"))
-    print(f"Running daily reports for profiles: {profiles}")
-    for profile_name in profiles:
-        run_report_for_profile(profile_name, report_date, bq_client, gemini_client)
-    print("All daily reports sent.")
-
-
-# ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
 

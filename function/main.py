@@ -734,6 +734,12 @@ def _handle_spike(
 # ---------------------------------------------------------------------------
 
 def _run_daily_report():
-    """Import and run the daily report pipeline."""
-    from scripts.daily_report import run_cloud_report
-    run_cloud_report()
+    """Run the daily report for every profile."""
+    from scripts.daily_report import run_report_for_profile
+    import datetime as _dt
+    report_date = _dt.datetime.now(_dt.timezone.utc).date()
+    gemini_client = _get_gemini_client()
+    profiles = sorted(p.stem for p in (_here / "profiles").glob("*.toml"))
+    print(f"Running daily reports for profiles: {profiles}")
+    for profile_name in profiles:
+        run_report_for_profile(profile_name, report_date, bq_client, gemini_client)
