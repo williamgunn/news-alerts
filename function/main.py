@@ -82,6 +82,28 @@ AI_KEYWORD_REGEX = (
 )
 AI_THEME_REGEX = r"(COMPUTER_ARTIFICIAL_INTELLIGENCE|TECH_ARTIFICIAL_INTELLIGENCE)"
 
+# Topics for Gemini-based article classification (used for spike detection).
+# Spike detection queries match on EITHER the legacy keyword tag OR these topics.
+SPIKE_TOPICS = ["ai safety", "ai governance", "ai regulation", "ai policy"]
+_TOPIC_DEFINITIONS = {
+    "ai safety": (
+        "AI alignment, existential risk from AI, AI x-risk, making AI systems safe or aligned "
+        "with human values, AI catastrophic risk, AI safety research"
+    ),
+    "ai governance": (
+        "AI oversight frameworks, AI accountability, AI ethics policy, AI auditing, "
+        "international AI governance bodies, responsible AI frameworks"
+    ),
+    "ai regulation": (
+        "AI laws, AI legislation, AI acts (e.g. EU AI Act, AI Safety Institute), "
+        "regulatory compliance for AI systems, government AI rulemaking"
+    ),
+    "ai policy": (
+        "Government AI strategies, national AI plans, AI executive orders, "
+        "public sector AI investment, AI geopolitics, AI diplomacy"
+    ),
+}
+
 # Eastern timezone for baseline calculations
 ET = datetime.timezone(datetime.timedelta(hours=-5))
 
@@ -169,13 +191,15 @@ WHERE keyword = @keyword
 
 # Spike baseline: count articles per hour on weekdays only, from the
 # previous weekday 6 AM ET to today 6 AM ET.
+# Matches on EITHER the legacy keyword tag OR the Gemini-classified topics column,
+# and deduplicates by URL to avoid double-counting during keyword→topic transition.
 SPIKE_BASELINE_QUERY = """
 WITH hourly AS (
   SELECT
     TIMESTAMP_TRUNC(discovered_at, HOUR) AS hour_ts,
-    COUNT(*) AS article_count
+    COUNT(DISTINCT url) AS article_count
   FROM `{project}.{dataset}.{table}`
-  WHERE keyword = @keyword
+  WHERE (keyword = @keyword OR @keyword IN UNNEST(topics))
     AND discovered_at >= @baseline_start
     AND discovered_at < @baseline_end
   GROUP BY hour_ts
@@ -187,9 +211,9 @@ FROM hourly
 """
 
 SPIKE_CURRENT_QUERY = """
-SELECT COUNT(*) AS article_count
+SELECT COUNT(DISTINCT url) AS article_count
 FROM `{project}.{dataset}.{table}`
-WHERE keyword = @keyword
+WHERE (keyword = @keyword OR @keyword IN UNNEST(topics))
   AND discovered_at >= @hour_start
   AND discovered_at < @hour_end
 """
@@ -197,7 +221,7 @@ WHERE keyword = @keyword
 SPIKE_ARTICLES_QUERY = """
 SELECT title, url, exa_text, domain
 FROM `{project}.{dataset}.{table}`
-WHERE keyword = @keyword
+WHERE (keyword = @keyword OR @keyword IN UNNEST(topics))
   AND discovered_at >= @hour_start
   AND discovered_at < @hour_end
   AND exa_text IS NOT NULL
@@ -324,8 +348,28 @@ def ingest_articles(keyword: str):
     # Fetch full text from Exa
     exa_texts = _fetch_exa_texts(new_articles)
 
+    # Classify articles into specific topics (ai safety, ai governance, etc.)
+    topics_by_url: dict[str, list[str]] = {}
+    _topic_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        _topic_future = _topic_exec.submit(
+            _classify_topics, new_articles, exa_texts, _get_gemini_client()
+        )
+        topics_by_url = _topic_future.result(timeout=90)
+        counts: dict[str, int] = {}
+        for topics in topics_by_url.values():
+            for t in topics:
+                counts[t] = counts.get(t, 0) + 1
+        print(f"[{keyword}] Topics classified: {counts or 'none'}")
+    except concurrent.futures.TimeoutError:
+        print(f"[{keyword}] Topic classification timed out (non-fatal)")
+    except Exception as exc:
+        print(f"[{keyword}] Topic classification error (non-fatal): {exc}")
+    finally:
+        _topic_exec.shutdown(wait=False)
+
     # Store to article_log
-    _save_articles(keyword, new_articles, exa_texts)
+    _save_articles(keyword, new_articles, exa_texts, topics_by_url)
 
 
 def _get_existing_urls(keyword: str) -> set[str]:
@@ -383,10 +427,64 @@ def _fetch_exa_texts(articles: list[dict]) -> dict[str, str]:
     return texts
 
 
+def _classify_topics(
+    articles: list[dict],
+    exa_texts: dict[str, str],
+    gemini_client,
+) -> dict[str, list[str]]:
+    """Classify articles into specific topics using Gemini.
+
+    Returns {url: [topic, ...]} — empty list means no specific topic matched.
+    Runs in a background thread so the caller can apply a timeout.
+    """
+    if not articles:
+        return {}
+
+    topic_defs = "\n".join(
+        f"- {t}: {desc}" for t, desc in _TOPIC_DEFINITIONS.items()
+    )
+    items = []
+    for i, a in enumerate(articles):
+        text = exa_texts.get(a["url"], "")
+        snippet = ((a.get("title") or "") + " " + text)[:600].strip()
+        items.append(f"{i + 1}. {snippet}")
+
+    prompt = (
+        "Classify each news article snippet into zero or more of these topics.\n\n"
+        f"Topics:\n{topic_defs}\n\n"
+        "Return a JSON array, one entry per article:\n"
+        '[{"index": 1, "topics": ["ai safety"]}, {"index": 2, "topics": []}, ...]\n\n'
+        "Articles:\n" + "\n".join(items)
+    )
+
+    try:
+        response = gemini_client.models.generate_content(
+            model="gemini-2.5-pro",
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                max_output_tokens=1024,
+                temperature=0.0,
+                response_mime_type="application/json",
+            ),
+        )
+        classifications = json.loads(response.text)
+        result: dict[str, list[str]] = {}
+        for item in classifications:
+            idx = item.get("index", 0) - 1
+            if 0 <= idx < len(articles):
+                url = articles[idx]["url"]
+                result[url] = [t for t in item.get("topics", []) if t in SPIKE_TOPICS]
+        return result
+    except Exception as exc:
+        print(f"Topic classification error (non-fatal): {exc}")
+        return {}
+
+
 def _save_articles(
     keyword: str,
     articles: list[dict],
     exa_texts: dict[str, str],
+    topics_by_url: dict[str, list[str]] | None = None,
 ):
     """Insert articles into article_log."""
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -410,6 +508,7 @@ def _save_articles(
             "source": "ingest",
             "srclc": a.get("srclc"),
             "exa_text": exa_texts.get(a["url"]),
+            "topics": (topics_by_url or {}).get(a["url"], []),
             "v2_tone": a.get("v2_tone"),
             "v2_persons": a.get("v2_persons"),
             "v2_organizations": a.get("v2_organizations"),
