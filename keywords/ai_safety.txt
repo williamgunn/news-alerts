@@ -1,4 +1,3 @@
 artificial intelligence
 ai safety
-ai regulation
-ai governance
+ai policy
