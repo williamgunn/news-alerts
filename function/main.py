@@ -462,7 +462,7 @@ def _classify_topics(
             model="gemini-2.5-pro",
             contents=prompt,
             config=types.GenerateContentConfig(
-                max_output_tokens=1024,
+                max_output_tokens=4096,
                 temperature=0.0,
                 response_mime_type="application/json",
             ),
