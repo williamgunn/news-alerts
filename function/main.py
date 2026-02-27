@@ -84,23 +84,16 @@ AI_THEME_REGEX = r"(COMPUTER_ARTIFICIAL_INTELLIGENCE|TECH_ARTIFICIAL_INTELLIGENC
 
 # Topics for Gemini-based article classification (used for spike detection).
 # Spike detection queries match on EITHER the legacy keyword tag OR these topics.
-SPIKE_TOPICS = ["ai safety", "ai governance", "ai regulation", "ai policy"]
+SPIKE_TOPICS = ["ai safety", "ai policy"]
 _TOPIC_DEFINITIONS = {
     "ai safety": (
         "AI alignment, existential risk from AI, AI x-risk, making AI systems safe or aligned "
-        "with human values, AI catastrophic risk, AI safety research"
-    ),
-    "ai governance": (
-        "AI oversight frameworks, AI accountability, AI ethics policy, AI auditing, "
-        "international AI governance bodies, responsible AI frameworks"
-    ),
-    "ai regulation": (
-        "AI laws, AI legislation, AI acts (e.g. EU AI Act, AI Safety Institute), "
-        "regulatory compliance for AI systems, government AI rulemaking"
+        "with human values, AI catastrophic risk, AI safety research, model safety decisions"
     ),
     "ai policy": (
-        "Government AI strategies, national AI plans, AI executive orders, "
-        "public sector AI investment, AI geopolitics, AI diplomacy"
+        "AI laws, legislation, regulation, governance frameworks, oversight, accountability, "
+        "ethics policy, government AI strategies, national AI plans, AI executive orders, "
+        "international AI governance, regulatory compliance, AI geopolitics"
     ),
 }
 
