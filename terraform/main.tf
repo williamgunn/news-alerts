@@ -209,6 +209,32 @@ resource "google_bigquery_table" "tranco_top1m" {
   ])
 }
 
+resource "google_bigquery_table" "spike_log" {
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "spike_log"
+  deletion_protection = false
+
+  time_partitioning {
+    type  = "DAY"
+    field = "fired_at"
+  }
+
+  schema = jsonencode([
+    {
+      name        = "keyword"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Keyword or topic that triggered the spike alert"
+    },
+    {
+      name        = "fired_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When the spike alert was sent"
+    }
+  ])
+}
+
 # -----------------------------------------------------------------------------
 # Service Account & IAM
 # -----------------------------------------------------------------------------

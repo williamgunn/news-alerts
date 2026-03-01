@@ -66,10 +66,12 @@ def _load_keywords() -> list[str]:
     ]
 
 KEYWORDS = _load_keywords()
-SPIKE_Z_THRESHOLD = 3.0
+SPIKE_Z_THRESHOLD = 3.5
 SPIKE_MIN_VOLUME = 5
+SPIKE_COOLDOWN_HOURS = 3
 
 ARTICLE_LOG_TABLE = "article_log"
+SPIKE_LOG_TABLE = "spike_log"
 TRANCO_TABLE = "tranco_top1m"
 
 # Keyword regex for AI news (shared between ingestion and daily report)
@@ -229,6 +231,14 @@ WHERE (keyword = @keyword OR @keyword IN UNNEST(topics))
   AND discovered_at >= @window_start
   AND discovered_at < @window_end
 GROUP BY hour_ts
+"""
+
+SPIKE_COOLDOWN_QUERY = """
+SELECT fired_at
+FROM `{project}.{dataset}.{table}`
+WHERE keyword = @keyword
+  AND fired_at >= @cooldown_start
+LIMIT 1
 """
 
 
@@ -555,6 +565,32 @@ def _get_baseline_window(now_utc: datetime.datetime):
     return baseline_start.astimezone(datetime.timezone.utc), baseline_end.astimezone(datetime.timezone.utc)
 
 
+def _is_in_cooldown(keyword: str) -> bool:
+    """Return True if a spike alert for this keyword fired within the cooldown window."""
+    cooldown_start = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=SPIKE_COOLDOWN_HOURS)
+    sql = SPIKE_COOLDOWN_QUERY.format(
+        project=PROJECT_ID, dataset=DATASET_ID, table=SPIKE_LOG_TABLE
+    )
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ScalarQueryParameter("keyword", "STRING", keyword),
+            bigquery.ScalarQueryParameter("cooldown_start", "TIMESTAMP", cooldown_start),
+        ]
+    )
+    for _ in bq_client.query(sql, job_config=job_config).result():
+        return True
+    return False
+
+
+def _log_spike(keyword: str):
+    """Record that a spike alert fired for this keyword."""
+    table_ref = f"{PROJECT_ID}.{DATASET_ID}.{SPIKE_LOG_TABLE}"
+    now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+    errors = bq_client.insert_rows_json(table_ref, [{"keyword": keyword, "fired_at": now_iso}])
+    if errors:
+        print(f"spike_log insert error: {errors}")
+
+
 def check_spike(keyword: str):
     """Check if there's a volume spike in the past hour compared to
     the weekday baseline."""
@@ -606,7 +642,11 @@ def check_spike(keyword: str):
     )
 
     if z_score > SPIKE_Z_THRESHOLD and current_count > SPIKE_MIN_VOLUME:
+        if _is_in_cooldown(keyword):
+            print(f"[{keyword}] spike suppressed — cooldown active ({SPIKE_COOLDOWN_HOURS}h)")
+            return
         print(f">>> SPIKE DETECTED for '{keyword}' <<<")
+        _log_spike(keyword)
         _handle_spike(keyword, current_count, z_score, hour_start, hour_end)
 
 
