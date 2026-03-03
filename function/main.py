@@ -30,7 +30,13 @@ _here = Path(__file__).resolve().parent
 sys.path.insert(0, str(_here))
 sys.path.insert(0, str(_here.parent))
 from blocked_domains import build_blocked_url_filter_sql
-from scripts.news_analytics import batch_translate_titles, CURATED_DOMAIN_RANKS
+from scripts.news_analytics import (
+    batch_translate_titles,
+    CURATED_DOMAIN_RANKS,
+    GEMINI_PRO_MODEL,
+    GEMINI_FLASH_MODEL,
+    GEMINI_LOCATION,
+)
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -110,7 +116,7 @@ _gemini_client = None
 def _get_gemini_client():
     global _gemini_client
     if _gemini_client is None:
-        _gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
+        _gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
     return _gemini_client
 
 def _get_secret(secret_id: str) -> str:
@@ -477,12 +483,13 @@ def _classify_topics(
 
     try:
         response = gemini_client.models.generate_content(
-            model="gemini-2.5-pro",
+            model=GEMINI_FLASH_MODEL,
             contents=prompt,
             config=types.GenerateContentConfig(
                 max_output_tokens=4096,
                 temperature=0.0,
                 response_mime_type="application/json",
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
             ),
         )
         classifications = json.loads(response.text)
@@ -726,13 +733,21 @@ def _handle_spike(
     try:
         client = _get_gemini_client()
         response = client.models.generate_content(
-            model="gemini-2.5-pro",
-            contents=[system_instruction, user_prompt],
+            model=GEMINI_PRO_MODEL,
+            contents=user_prompt,
             config=types.GenerateContentConfig(
-                max_output_tokens=1024,
+                system_instruction=system_instruction,
+                max_output_tokens=8192,
                 temperature=0.2,
+                thinking_config=types.ThinkingConfig(thinking_budget=2048),
             ),
         )
+        candidate = response.candidates[0] if response.candidates else None
+        if candidate and str(candidate.finish_reason) in ("MAX_TOKENS", "FinishReason.MAX_TOKENS"):
+            print(
+                f"WARNING: Gemini hit max_output_tokens for spike summary — may be truncated. "
+                f"Usage: {response.usage_metadata}"
+            )
         summary = response.text.strip()
     except Exception as exc:
         print(f"Gemini error: {exc}")

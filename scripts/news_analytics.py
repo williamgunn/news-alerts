@@ -9,6 +9,12 @@ import pandas as pd
 from google import genai
 from google.genai import types
 
+# Canonical model constants — update here to roll all callers at once.
+GEMINI_PRO_MODEL = "gemini-3.1-pro-preview"
+GEMINI_FLASH_MODEL = "gemini-2.5-flash"
+# 3.1-pro-preview is only available via the global Vertex AI endpoint.
+GEMINI_LOCATION = "global"
+
 # Allow importing shared config from project root
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from blocked_domains import build_blocked_url_filter_sql
@@ -283,8 +289,13 @@ def batch_translate_titles(client: genai.Client, titles: list[str]) -> list[str]
 
         try:
             response = client.models.generate_content(
-                model="gemini-2.5-pro",
+                model=GEMINI_FLASH_MODEL,
                 contents=prompt,
+                config=types.GenerateContentConfig(
+                    max_output_tokens=2048,
+                    temperature=0.0,
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                ),
             )
             lines = response.text.strip().splitlines()
 
@@ -334,8 +345,16 @@ def generate_battle_narrative(client: genai.Client, df, days=1):
     4. Use business-casual, analyst tone.
     """
     
-    response = client.models.generate_content(
-        model="gemini-2.5-pro",
-        contents=prompt
-    )
-    return response.text.strip()
+    try:
+        response = client.models.generate_content(
+            model=GEMINI_PRO_MODEL,
+            contents=prompt,
+            config=types.GenerateContentConfig(
+                max_output_tokens=2048,
+                temperature=0.3,
+                thinking_config=types.ThinkingConfig(thinking_budget=1024),
+            ),
+        )
+        return response.text.strip()
+    except Exception as exc:
+        return f"Error generating battle narrative: {exc}"

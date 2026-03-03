@@ -26,7 +26,7 @@ from pathlib import Path
 # Allow importing shared config from project root
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import news_analytics
-from scripts.news_analytics import CURATED_DOMAIN_RANKS
+from scripts.news_analytics import CURATED_DOMAIN_RANKS, GEMINI_PRO_MODEL, GEMINI_LOCATION
 from scripts.slack_notify import post_slack_blocks
 
 from google.cloud import bigquery
@@ -333,11 +333,13 @@ def generate_daily_narrative(
 
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-pro",
-            contents=[DAILY_REPORT_SYSTEM, context],
+            model=GEMINI_PRO_MODEL,
+            contents=context,
             config=types.GenerateContentConfig(
+                system_instruction=DAILY_REPORT_SYSTEM,
                 max_output_tokens=16384,
                 temperature=0.3,
+                thinking_config=types.ThinkingConfig(thinking_budget=8192),
             ),
         )
         # Warn if the model hit the token limit (thinking tokens count against budget)
@@ -616,7 +618,7 @@ def main():
     bq_client = bigquery.Client(project=PROJECT_ID)
     gemini_client = (
         None if args.skip_gemini
-        else genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
+        else genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
     )
 
     report = run_report_for_profile(args.profile, report_date, bq_client, gemini_client)

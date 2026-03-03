@@ -1,7 +1,6 @@
 functions-framework
 google-cloud-bigquery
 google-cloud-secret-manager
-google-cloud-aiplatform>=1.38.0
 google-genai
 exa-py
 pandas

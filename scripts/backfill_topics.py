@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from google.cloud import bigquery
 from google import genai
 from google.genai import types
+from scripts.news_analytics import GEMINI_FLASH_MODEL
 
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
@@ -69,12 +70,13 @@ def classify_batch(
 
     try:
         response = client.models.generate_content(
-            model="gemini-2.5-pro",
+            model=GEMINI_FLASH_MODEL,
             contents=prompt,
             config=types.GenerateContentConfig(
                 max_output_tokens=4096,
                 temperature=0.0,
                 response_mime_type="application/json",
+                thinking_config=types.ThinkingConfig(thinking_budget=0),
             ),
         )
         classifications = json.loads(response.text)
