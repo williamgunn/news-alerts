@@ -37,6 +37,7 @@ from scripts.news_analytics import (
     GEMINI_FLASH_MODEL,
     GEMINI_LOCATION,
 )
+from scripts.postmark import send_email as postmark_send_email
 
 # ---------------------------------------------------------------------------
 # Configuration
@@ -44,8 +45,6 @@ from scripts.news_analytics import (
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 REGION = os.environ.get("GCP_REGION", "us-central1")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
-POSTMARK_FROM = os.environ.get("POSTMARK_FROM", "noreply@alerts.metasynthesis.net")
-
 def _load_keywords() -> list[str]:
     """Load the union of all keywords from every profile's keywords file.
 
@@ -159,13 +158,6 @@ def _get_secret(secret_id: str) -> str:
     name = f"projects/{PROJECT_ID}/secrets/{secret_id}/versions/latest"
     response = secrets_client.access_secret_version(request={"name": name})
     return response.payload.data.decode("UTF-8")
-
-_postmark_token = None
-def _get_postmark_token() -> str:
-    global _postmark_token
-    if _postmark_token is None:
-        _postmark_token = os.environ.get("POSTMARK_SERVER_TOKEN") or _get_secret("postmark_server_token")
-    return _postmark_token
 
 _exa_client = None
 def _get_exa() -> Exa:
@@ -701,40 +693,6 @@ def check_spike(keyword: str):
         _handle_spike(keyword, current_count, z_score, hour_start, hour_end, recipients)
 
 
-def _send_postmark_email(
-    recipients: list[str],
-    subject: str,
-    html_body: str,
-    text_body: str,
-):
-    """Send a transactional email via Postmark."""
-    try:
-        token = _get_postmark_token()
-        resp = requests.post(
-            "https://api.postmarkapp.com/email",
-            headers={
-                "X-Postmark-Server-Token": token,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            json={
-                "From": POSTMARK_FROM,
-                "To": ", ".join(recipients),
-                "Subject": subject,
-                "HtmlBody": html_body,
-                "TextBody": text_body,
-                "MessageStream": "outbound",
-            },
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            print(f"Postmark error {resp.status_code}: {resp.text}")
-        else:
-            print(f"Email sent to {len(recipients)} recipient(s) via Postmark")
-    except Exception as exc:
-        print(f"Postmark error (non-fatal): {exc}")
-
-
 def _sparkline(values: list[int]) -> str:
     """Return an 8-level block-character sparkline for a list of counts.
     The highest value always maps to █ so the spike is always visually obvious."""
@@ -921,7 +879,7 @@ def _handle_spike(
 {source_items}
 </ul>
 """
-        _send_postmark_email(
+        postmark_send_email(
             recipients=recipients,
             subject=f"Spike Detected: {keyword}",
             html_body=html_body,

@@ -27,6 +27,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import news_analytics
 from scripts.news_analytics import CURATED_DOMAIN_RANKS, GEMINI_PRO_MODEL, GEMINI_LOCATION
+from scripts.postmark import send_email as postmark_send_email
 from scripts.slack_notify import post_slack_blocks
 
 from google.cloud import bigquery
@@ -78,8 +79,9 @@ def load_profile(name: str) -> tuple[list[str], dict]:
 
     entity_config: dict[str, list[str]] = config.get("entities", {})
     context_regex: str | None = config.get("context_regex")
+    email_recipients: list[str] = config.get("email_recipients", [])
 
-    return keywords, entity_config, context_regex
+    return keywords, entity_config, context_regex, email_recipients
 
 
 # ---------------------------------------------------------------------------
@@ -519,6 +521,63 @@ def _rank_articles(articles: list[dict]) -> list[dict]:
 # Core report runner (shared by CLI and Cloud Function)
 # ---------------------------------------------------------------------------
 
+def _format_daily_report_html(
+    report_date: datetime.date,
+    profile_name: str,
+    aggregates: dict,
+    narrative: str,
+    articles: list[dict],
+    entity_df=None,
+) -> str:
+    """Build an HTML email body for the daily report."""
+    avg = aggregates["avg_tone"]
+    tone_label = (
+        f"+{avg:.1f} (positive)" if avg > 1
+        else f"{avg:.1f} (negative)" if avg < -1
+        else f"{avg:.1f} (neutral)"
+    )
+
+    top_articles = [a for a in articles[:7] if a.get("title") and a.get("url")]
+    article_rows = "\n".join(
+        f'<li><a href="{a["url"]}">{a["title"]}</a> &mdash; {a.get("domain", "")}</li>'
+        for a in top_articles
+    )
+
+    entity_rows = ""
+    if entity_df is not None and not entity_df.empty:
+        rows = []
+        for _, row in entity_df.iterrows():
+            sov = row.get("share_of_voice", 0)
+            tone = row.get("avg_tone", 0)
+            rows.append(
+                f'<tr><td>{row["entity"]}</td>'
+                f'<td>{row.get("article_count", 0)}</td>'
+                f'<td>{sov:.1f}%</td>'
+                f'<td>{tone:+.1f}</td></tr>'
+            )
+        entity_rows = (
+            "<h3>Share of Voice</h3>"
+            '<table border="1" cellpadding="4" cellspacing="0" style="border-collapse:collapse">'
+            "<tr><th>Entity</th><th>Articles</th><th>SoV</th><th>Tone</th></tr>"
+            + "\n".join(rows)
+            + "</table>"
+        )
+
+    persons = ", ".join(f"{n} ({c})" for n, c in aggregates["top_persons"][:5])
+    orgs = ", ".join(f"{n} ({c})" for n, c in aggregates["top_orgs"][:5])
+
+    return f"""\
+<h2>&#x1F4F0; Daily AI News &mdash; {report_date.isoformat()} [{profile_name}]</h2>
+<p><strong>Articles:</strong> {aggregates['total_articles']} &nbsp;&nbsp; <strong>Avg Tone:</strong> {tone_label}</p>
+<p>{narrative}</p>
+<h3>Top Stories</h3>
+<ol>{article_rows}</ol>
+{entity_rows}
+{"<p><strong>People:</strong> " + persons + "</p>" if persons else ""}
+{"<p><strong>Organizations:</strong> " + orgs + "</p>" if orgs else ""}
+"""
+
+
 def run_report_for_profile(
     profile_name: str,
     report_date: datetime.date,
@@ -532,7 +591,7 @@ def run_report_for_profile(
 
     Returns the formatted report string (for CLI output / file writing).
     """
-    keywords, entity_config, context_filter = load_profile(profile_name)
+    keywords, entity_config, context_filter, email_recipients = load_profile(profile_name)
     print(f"[{profile_name}] keywords: {keywords}")
 
     # Fetch and deduplicate articles across all profile keywords
@@ -571,6 +630,19 @@ def run_report_for_profile(
     send_daily_report_slack(
         report_date, profile_name, aggregates, narrative, ranked_articles, entity_df
     )
+
+    if email_recipients:
+        print(f"[{profile_name}] Sending email to {len(email_recipients)} recipient(s)...")
+        text_report = format_report(report_date, profile_name, aggregates, narrative, ranked_articles)
+        html_body = _format_daily_report_html(
+            report_date, profile_name, aggregates, narrative, ranked_articles, entity_df
+        )
+        postmark_send_email(
+            recipients=email_recipients,
+            subject=f"Daily AI News — {report_date.isoformat()} [{profile_name}]",
+            html_body=html_body,
+            text_body=text_report,
+        )
 
     return format_report(report_date, profile_name, aggregates, narrative, ranked_articles)
 

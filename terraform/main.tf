@@ -276,6 +276,7 @@ resource "null_resource" "function_build" {
     news_analytics   = filemd5("${path.module}/../scripts/news_analytics.py")
     daily_report     = filemd5("${path.module}/../scripts/daily_report.py")
     slack_notify     = filemd5("${path.module}/../scripts/slack_notify.py")
+    postmark         = filemd5("${path.module}/../scripts/postmark.py")
     battle_card      = filemd5("${path.module}/../scripts/battle_card.py")
     scripts_init     = filemd5("${path.module}/../scripts/__init__.py")
     curated_domains  = filemd5("${path.module}/../deduplicated_domains.csv")
@@ -301,6 +302,7 @@ resource "null_resource" "function_build" {
       cp ${path.module}/../scripts/news_analytics.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/daily_report.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/slack_notify.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/postmark.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/battle_card.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../profiles/*.toml ${path.module}/.build/staging/profiles/
       cp ${path.module}/../keywords/*.txt ${path.module}/.build/staging/keywords/
