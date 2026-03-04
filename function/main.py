@@ -44,6 +44,8 @@ from scripts.news_analytics import (
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 REGION = os.environ.get("GCP_REGION", "us-central1")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
+POSTMARK_FROM = os.environ.get("POSTMARK_FROM", "noreply@alerts.metasynthesis.net")
+
 def _load_keywords() -> list[str]:
     """Load the union of all keywords from every profile's keywords file.
 
@@ -71,7 +73,41 @@ def _load_keywords() -> list[str]:
         k.strip() for k in os.environ.get("TARGET_KEYWORDS", "").split(",") if k.strip()
     ]
 
+def _load_spike_recipients() -> dict[str, list[str]]:
+    """Build keyword/topic → email recipients mapping from all profiles.
+
+    Each profile can declare email_recipients (list of addresses) and
+    spike_topics (topics that should trigger email for that profile).
+    Keywords from the profile's keywords_file are also mapped.
+    """
+    profiles_dir = _here / "profiles"
+    if not profiles_dir.exists():
+        return {}
+
+    mapping: dict[str, list[str]] = {}
+    for profile_path in sorted(profiles_dir.glob("*.toml")):
+        with open(profile_path, "rb") as f:
+            config = tomllib.load(f)
+        recipients = config.get("email_recipients", [])
+        if not recipients:
+            continue
+        kw_file = _here / config.get("keywords_file", "")
+        if kw_file.exists():
+            for line in kw_file.read_text().splitlines():
+                kw = line.strip()
+                if kw and not kw.startswith("#"):
+                    for r in recipients:
+                        if r not in mapping.setdefault(kw, []):
+                            mapping[kw].append(r)
+        for topic in config.get("spike_topics", []):
+            for r in recipients:
+                if r not in mapping.setdefault(topic, []):
+                    mapping[topic].append(r)
+    return mapping
+
+
 KEYWORDS = _load_keywords()
+SPIKE_RECIPIENTS = _load_spike_recipients()
 SPIKE_Z_THRESHOLD = 3.5
 SPIKE_MIN_VOLUME = 5
 SPIKE_COOLDOWN_HOURS = 3
@@ -123,6 +159,13 @@ def _get_secret(secret_id: str) -> str:
     name = f"projects/{PROJECT_ID}/secrets/{secret_id}/versions/latest"
     response = secrets_client.access_secret_version(request={"name": name})
     return response.payload.data.decode("UTF-8")
+
+_postmark_token = None
+def _get_postmark_token() -> str:
+    global _postmark_token
+    if _postmark_token is None:
+        _postmark_token = os.environ.get("POSTMARK_SERVER_TOKEN") or _get_secret("postmark_server_token")
+    return _postmark_token
 
 _exa_client = None
 def _get_exa() -> Exa:
@@ -654,7 +697,42 @@ def check_spike(keyword: str):
             return
         print(f">>> SPIKE DETECTED for '{keyword}' <<<")
         _log_spike(keyword)
-        _handle_spike(keyword, current_count, z_score, hour_start, hour_end)
+        recipients = SPIKE_RECIPIENTS.get(keyword, [])
+        _handle_spike(keyword, current_count, z_score, hour_start, hour_end, recipients)
+
+
+def _send_postmark_email(
+    recipients: list[str],
+    subject: str,
+    html_body: str,
+    text_body: str,
+):
+    """Send a transactional email via Postmark."""
+    try:
+        token = _get_postmark_token()
+        resp = requests.post(
+            "https://api.postmarkapp.com/email",
+            headers={
+                "X-Postmark-Server-Token": token,
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            json={
+                "From": POSTMARK_FROM,
+                "To": ", ".join(recipients),
+                "Subject": subject,
+                "HtmlBody": html_body,
+                "TextBody": text_body,
+                "MessageStream": "outbound",
+            },
+            timeout=10,
+        )
+        if resp.status_code != 200:
+            print(f"Postmark error {resp.status_code}: {resp.text}")
+        else:
+            print(f"Email sent to {len(recipients)} recipient(s) via Postmark")
+    except Exception as exc:
+        print(f"Postmark error (non-fatal): {exc}")
 
 
 def _sparkline(values: list[int]) -> str:
@@ -673,6 +751,7 @@ def _handle_spike(
     z_score: float,
     hour_start: datetime.datetime,
     hour_end: datetime.datetime,
+    recipients: list[str] | None = None,
 ):
     """Read recent articles from article_log, summarize with Gemini,
     and send Slack alert."""
@@ -781,7 +860,7 @@ def _handle_spike(
 
     # Send Slack alert
     source_links = "\n".join(
-        f"• <{a['url']}|{a['title']}>" for a in articles[:5]
+        f"• <{a['url']}|{a['title']}>" for a in articles
     )
     vol_line = f"*Volume:* {volume}   {spark}   *Z-Score:* {z_score:.2f}" if spark else f"*Volume:* {volume} articles   *Z-Score:* {z_score:.2f}"
     slack_url = _get_secret("slack_webhook_url")
@@ -816,7 +895,7 @@ def _handle_spike(
 
     # Signal-pasteable version
     source_lines = "\n".join(
-        f"• {a['title']} — {a['domain']}\n  {a['url']}" for a in articles[:5]
+        f"• {a['title']} — {a['domain']}\n  {a['url']}" for a in articles
     )
     signal_msg = (
         f"🚨 *Spike Detected: {keyword}*\n\n"
@@ -825,6 +904,29 @@ def _handle_spike(
         f"📰 *Sources:*\n{source_lines}"
     )
     print(f"--- Signal message ---\n{signal_msg}\n--- end ---")
+
+    # Email via Postmark
+    if recipients:
+        source_items = "\n".join(
+            f"<li><a href='{a['url']}'>{a['title']}</a> &mdash; {a['domain']}</li>"
+            for a in articles
+        )
+        html_body = f"""\
+<h2>&#x1F6A8; Spike Detected: {keyword}</h2>
+<p><strong>Volume:</strong> {volume} articles &nbsp;&nbsp; <strong>Z-Score:</strong> {z_score:.2f}</p>
+{"<p><strong>Trend:</strong> " + spark + "</p>" if spark else ""}
+<p><strong>Summary:</strong><br>{summary}</p>
+<h3>Sources</h3>
+<ul>
+{source_items}
+</ul>
+"""
+        _send_postmark_email(
+            recipients=recipients,
+            subject=f"Spike Detected: {keyword}",
+            html_body=html_body,
+            text_body=signal_msg,
+        )
 
 
 # ---------------------------------------------------------------------------

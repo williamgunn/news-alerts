@@ -1,5 +1,7 @@
 # Daily report profile: AI safety & governance organisations
 keywords_file = "keywords/ai_safety.txt"
+email_recipients = ["william.gunn@gmail.com"]
+spike_topics = ["ai safety", "ai policy"]
 tranco_rank_limit = 5000
 
 # Required context: suppress false positives for terms that are ambiguous outside
