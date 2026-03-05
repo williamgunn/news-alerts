@@ -26,7 +26,7 @@ from pathlib import Path
 # Allow importing shared config from project root
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import news_analytics
-from scripts.news_analytics import CURATED_DOMAIN_RANKS, GEMINI_PRO_MODEL, GEMINI_LOCATION
+from scripts.news_analytics import CURATED_DOMAIN_RANKS, GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL, GEMINI_LOCATION
 from scripts.postmark import send_email as postmark_send_email
 from scripts.slack_notify import post_slack_blocks
 
@@ -335,7 +335,7 @@ def generate_daily_narrative(
 
     try:
         response = client.models.generate_content(
-            model=GEMINI_PRO_MODEL,
+            model=GEMINI_FLASH_MODEL,
             contents=context,
             config=types.GenerateContentConfig(
                 system_instruction=DAILY_REPORT_SYSTEM,

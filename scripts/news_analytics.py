@@ -11,7 +11,7 @@ from google.genai import types
 
 # Canonical model constants — update here to roll all callers at once.
 GEMINI_PRO_MODEL = "gemini-3.1-pro-preview"
-GEMINI_FLASH_MODEL = "gemini-2.5-flash"
+GEMINI_FLASH_MODEL = "gemini-3-flash-preview"
 # 3.1-pro-preview is only available via the global Vertex AI endpoint.
 GEMINI_LOCATION = "global"
 
