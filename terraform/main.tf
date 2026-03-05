@@ -53,7 +53,7 @@ resource "google_cloud_scheduler_job" "news_alerts_schedule" {
 
 resource "google_cloud_scheduler_job" "daily_report_schedule" {
   name      = "daily-report-schedule"
-  schedule  = "0 17 * * *"
+  schedule  = "0 8 * * *"
   time_zone = "America/Los_Angeles"
 
   pubsub_target {
