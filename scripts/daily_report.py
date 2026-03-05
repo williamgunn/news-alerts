@@ -100,6 +100,19 @@ WHERE keyword = @keyword
 ORDER BY discovered_at DESC
 """
 
+DAILY_STATS_QUERY = """
+SELECT
+  DATE(discovered_at) AS day,
+  COUNT(DISTINCT url) AS article_count,
+  AVG(SAFE_CAST(SPLIT(v2_tone, ',')[OFFSET(0)] AS FLOAT64)) AS avg_tone
+FROM `{project}.{dataset}.article_log`
+WHERE keyword IN UNNEST(@keywords)
+  AND discovered_at >= @week_start
+  AND discovered_at < @day_end
+GROUP BY day
+ORDER BY day
+"""
+
 # ---------------------------------------------------------------------------
 # Gemini prompt
 # ---------------------------------------------------------------------------
@@ -225,6 +238,7 @@ def load_articles_from_log(
             "v2_organizations": row.v2_organizations,
             "v2_themes": row.v2_themes,
             "v2_locations": row.v2_locations,
+            "discovered_at": row.discovered_at,
         })
 
     return articles
@@ -422,6 +436,10 @@ def send_daily_report_slack(
     narrative: str,
     articles: list[dict],
     entity_df=None,
+    volume_spark: str = "",
+    tone_spark: str = "",
+    volume_pct_change: float | None = None,
+    tone_pct_change: float | None = None,
 ) -> None:
     """Post a rich daily report to Slack.
     Articles should be pre-sorted by curated domain rank."""
@@ -453,6 +471,19 @@ def send_daily_report_slack(
             ],
         },
     ]
+
+    if volume_spark or tone_spark:
+        spark_lines = []
+        if volume_spark:
+            pct = f"  {_format_pct_change(volume_pct_change, html=False)}" if volume_pct_change is not None else ""
+            spark_lines.append(f"*Volume* `{volume_spark}`{pct}")
+        if tone_spark:
+            pct = f"  {_format_pct_change(tone_pct_change, html=False)}" if tone_pct_change is not None else ""
+            spark_lines.append(f"*Sentiment* `{tone_spark}`{pct}")
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": "\n".join(spark_lines)},
+        })
 
     # Entity share-of-voice breakdown
     if entity_df is not None and not entity_df.empty:
@@ -517,6 +548,87 @@ def _rank_articles(articles: list[dict]) -> list[dict]:
     )
 
 
+def sparkline(values: list[float], *, min_val: float | None = None) -> str:
+    """Return an 8-level block-character sparkline for a list of numbers.
+    min_val pins the baseline (e.g. 0 for counts so empty hours show ▁)."""
+    bars = "▁▂▃▄▅▆▇█"
+    if not values:
+        return ""
+    lo = min_val if min_val is not None else min(values)
+    hi = max(values)
+    if hi == lo:
+        return "▄" * len(values)
+    return "".join(bars[round((v - lo) / (hi - lo) * 7)] for v in values)
+
+
+def compute_sparklines(
+    bq_client: bigquery.Client,
+    keywords: list[str],
+    report_date: datetime.date,
+) -> tuple[str, str, float | None, float | None]:
+    """Compute 7-day daily volume and sentiment sparklines plus day-over-day
+    percent changes.
+    Returns (volume_sparkline, tone_sparkline, volume_pct_change, tone_pct_change).
+    Pct changes are None when yesterday had no data.
+    """
+    day_end = datetime.datetime.combine(
+        report_date + datetime.timedelta(days=1), datetime.time.min,
+        tzinfo=datetime.timezone.utc,
+    )
+    week_start = day_end - datetime.timedelta(days=7)
+    sql = DAILY_STATS_QUERY.format(project=PROJECT_ID, dataset=DATASET_ID)
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=[
+            bigquery.ArrayQueryParameter("keywords", "STRING", keywords),
+            bigquery.ScalarQueryParameter("week_start", "TIMESTAMP", week_start),
+            bigquery.ScalarQueryParameter("day_end", "TIMESTAMP", day_end),
+        ]
+    )
+    daily_counts: dict[datetime.date, int] = {}
+    daily_tones: dict[datetime.date, float] = {}
+    for row in bq_client.query(sql, job_config=job_config).result():
+        daily_counts[row.day] = row.article_count
+        if row.avg_tone is not None:
+            daily_tones[row.day] = row.avg_tone
+
+    days = [(report_date - datetime.timedelta(days=6 - i)) for i in range(7)]
+    volume_spark = sparkline([daily_counts.get(d, 0) for d in days], min_val=0)
+    tone_spark = sparkline([daily_tones.get(d, 0.0) for d in days])
+
+    yesterday = report_date - datetime.timedelta(days=1)
+
+    today_count = daily_counts.get(report_date, 0)
+    yesterday_count = daily_counts.get(yesterday, 0)
+    volume_pct_change = (
+        (today_count - yesterday_count) / yesterday_count * 100
+        if yesterday_count > 0 else None
+    )
+
+    today_tone = daily_tones.get(report_date)
+    yesterday_tone = daily_tones.get(yesterday)
+    tone_pct_change = (
+        (today_tone - yesterday_tone) / abs(yesterday_tone) * 100
+        if yesterday_tone is not None and yesterday_tone != 0 else None
+    )
+
+    return volume_spark, tone_spark, volume_pct_change, tone_pct_change
+
+
+def _format_pct_change(pct: float | None, *, html: bool) -> str:
+    """Format a percent change with a directional arrow, coloured for the medium."""
+    if pct is None:
+        return ""
+    sign = "+" if pct >= 0 else ""
+    label = f"{sign}{pct:.0f}%"
+    if html:
+        color = "#2e7d32" if pct >= 0 else "#c62828"
+        arrow = "▲" if pct >= 0 else "▼"
+        return f'<span style="color:{color}">{arrow} {label}</span>'
+    else:
+        arrow = "🟢 ↑" if pct >= 0 else "🔴 ↓"
+        return f"{arrow} {label}"
+
+
 # ---------------------------------------------------------------------------
 # Core report runner (shared by CLI and Cloud Function)
 # ---------------------------------------------------------------------------
@@ -528,6 +640,10 @@ def _format_daily_report_html(
     narrative: str,
     articles: list[dict],
     entity_df=None,
+    volume_spark: str = "",
+    tone_spark: str = "",
+    volume_pct_change: float | None = None,
+    tone_pct_change: float | None = None,
 ) -> str:
     """Build an HTML email body for the daily report."""
     avg = aggregates["avg_tone"]
@@ -566,10 +682,21 @@ def _format_daily_report_html(
     persons = ", ".join(f"{n} ({c})" for n, c in aggregates["top_persons"][:5])
     orgs = ", ".join(f"{n} ({c})" for n, c in aggregates["top_orgs"][:5])
 
+    spark_html = ""
+    if volume_spark or tone_spark:
+        spark_rows = []
+        if volume_spark:
+            pct = f" &nbsp;{_format_pct_change(volume_pct_change, html=True)}" if volume_pct_change is not None else ""
+            spark_rows.append(f"<strong>Volume:</strong> <code>{volume_spark}</code>{pct}")
+        if tone_spark:
+            pct = f" &nbsp;{_format_pct_change(tone_pct_change, html=True)}" if tone_pct_change is not None else ""
+            spark_rows.append(f"<strong>Sentiment:</strong> <code>{tone_spark}</code>{pct}")
+        spark_html = "<p>" + " &nbsp;&nbsp; ".join(spark_rows) + "</p>"
+
     return f"""\
 <h2>&#x1F4F0; Daily AI News &mdash; {report_date.isoformat()} [{profile_name}]</h2>
 <p><strong>Articles:</strong> {aggregates['total_articles']} &nbsp;&nbsp; <strong>Avg Tone:</strong> {tone_label}</p>
-<p>{narrative}</p>
+{spark_html}<p>{narrative}</p>
 <h3>Top Stories</h3>
 <ol>{article_rows}</ol>
 {entity_rows}
@@ -612,6 +739,7 @@ def run_report_for_profile(
 
     ranked_articles = _rank_articles(all_articles)
     aggregates = aggregate_data(all_articles)
+    volume_spark, tone_spark, volume_pct_change, tone_pct_change = compute_sparklines(bq_client, keywords, report_date)
 
     if gemini_client is None:
         narrative = "(Gemini narrative skipped)"
@@ -628,14 +756,18 @@ def run_report_for_profile(
 
     print(f"[{profile_name}] Sending Slack notification...")
     send_daily_report_slack(
-        report_date, profile_name, aggregates, narrative, ranked_articles, entity_df
+        report_date, profile_name, aggregates, narrative, ranked_articles, entity_df,
+        volume_spark=volume_spark, tone_spark=tone_spark,
+        volume_pct_change=volume_pct_change, tone_pct_change=tone_pct_change,
     )
 
     if email_recipients:
         print(f"[{profile_name}] Sending email to {len(email_recipients)} recipient(s)...")
         text_report = format_report(report_date, profile_name, aggregates, narrative, ranked_articles)
         html_body = _format_daily_report_html(
-            report_date, profile_name, aggregates, narrative, ranked_articles, entity_df
+            report_date, profile_name, aggregates, narrative, ranked_articles, entity_df,
+            volume_spark=volume_spark, tone_spark=tone_spark,
+            volume_pct_change=volume_pct_change, tone_pct_change=tone_pct_change,
         )
         postmark_send_email(
             recipients=email_recipients,
