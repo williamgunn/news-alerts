@@ -4,7 +4,7 @@ import os
 import requests
 
 _token_cache: str | None = None
-FROM_ADDRESS = os.environ.get("POSTMARK_FROM", "noreply@alerts.metasynthesis.net")
+FROM_ADDRESS = os.environ.get("POSTMARK_FROM", "newsalertbot@alerts.metasynthesis.net")
 
 
 def _get_token() -> str:
