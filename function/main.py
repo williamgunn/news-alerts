@@ -107,7 +107,7 @@ def _load_spike_recipients() -> dict[str, list[str]]:
 
 KEYWORDS = _load_keywords()
 SPIKE_RECIPIENTS = _load_spike_recipients()
-SPIKE_Z_THRESHOLD = 3.5
+SPIKE_Z_THRESHOLD = 4.0
 SPIKE_MIN_VOLUME = 5
 SPIKE_COOLDOWN_HOURS = 3
 
@@ -272,6 +272,18 @@ WHERE (keyword = @keyword OR @keyword IN UNNEST(topics))
   AND discovered_at >= @window_start
   AND discovered_at < @window_end
 GROUP BY hour_ts
+"""
+
+SPIKE_TONE_DAILY_QUERY = """
+SELECT
+  DATE(discovered_at) AS day,
+  AVG(SAFE_CAST(SPLIT(v2_tone, ',')[OFFSET(0)] AS FLOAT64)) AS avg_tone
+FROM `{project}.{dataset}.{table}`
+WHERE (keyword = @keyword OR @keyword IN UNNEST(topics))
+  AND discovered_at >= @week_start
+  AND discovered_at < @day_end
+GROUP BY day
+ORDER BY day
 """
 
 SPIKE_COOLDOWN_QUERY = """
@@ -790,8 +802,11 @@ def _handle_spike(
         print(f"Gemini error: {exc}")
         summary = f"Error generating summary for {keyword}."
 
-    # Build sparkline from last 12 hourly counts
+    # Build sparklines from last 12 hourly counts and tone
     spark = ""
+    tone_spark = ""
+    current_tone = 0.0
+    tone_arrow = ""
     try:
         spark_start = hour_end - datetime.timedelta(hours=12)
         spark_sql = SPIKE_HOURLY_QUERY.format(
@@ -804,7 +819,7 @@ def _handle_spike(
                 bigquery.ScalarQueryParameter("window_end", "TIMESTAMP", hour_end),
             ]
         )
-        hourly = {
+        hourly_vol = {
             row.hour_ts.astimezone(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0): row.article_count
             for row in bq_client.query(spark_sql, job_config=spark_config).result()
         }
@@ -812,7 +827,47 @@ def _handle_spike(
             (hour_end - datetime.timedelta(hours=i)).replace(minute=0, second=0, microsecond=0)
             for i in range(11, -1, -1)
         ]
-        spark = _sparkline([hourly.get(slot, 0) for slot in slots])
+        spark = _sparkline([hourly_vol.get(slot, 0) for slot in slots])
+
+        # 7-day daily tone sparkline (separate query — hourly is too noisy)
+        today = hour_end.date()
+        week_start = datetime.datetime.combine(
+            today - datetime.timedelta(days=6), datetime.time.min, tzinfo=datetime.timezone.utc
+        )
+        day_end_ts = datetime.datetime.combine(
+            today + datetime.timedelta(days=1), datetime.time.min, tzinfo=datetime.timezone.utc
+        )
+        tone_sql = SPIKE_TONE_DAILY_QUERY.format(
+            project=PROJECT_ID, dataset=DATASET_ID, table=ARTICLE_LOG_TABLE
+        )
+        tone_config = bigquery.QueryJobConfig(
+            query_parameters=[
+                bigquery.ScalarQueryParameter("keyword", "STRING", keyword),
+                bigquery.ScalarQueryParameter("week_start", "TIMESTAMP", week_start),
+                bigquery.ScalarQueryParameter("day_end", "TIMESTAMP", day_end_ts),
+            ]
+        )
+        daily_tone = {
+            row.day: row.avg_tone
+            for row in bq_client.query(tone_sql, job_config=tone_config).result()
+            if row.avg_tone is not None
+        }
+        days = [(today - datetime.timedelta(days=6 - i)) for i in range(7)]
+        tone_vals = [daily_tone.get(d) for d in days]
+        filled = [v for v in tone_vals if v is not None]
+        if filled:
+            bars = "▁▂▃▄▅▆▇█"
+            lo, hi = min(filled), max(filled)
+            tone_spark = "".join(
+                bars[round((v - lo) / (hi - lo) * 7)] if v is not None else "▁"
+                for v in tone_vals
+            ) if hi != lo else "▄" * len(days)
+            current_tone = daily_tone.get(today, filled[-1])
+            yesterday_tone = daily_tone.get(today - datetime.timedelta(days=1))
+            if yesterday_tone is not None:
+                tone_arrow = "↑" if current_tone > yesterday_tone else "↓"
+            else:
+                tone_arrow = ""
     except Exception as exc:
         print(f"Sparkline fetch error (non-fatal): {exc}")
 
@@ -821,6 +876,7 @@ def _handle_spike(
         f"• <{a['url']}|{a['title']}>" for a in articles
     )
     vol_line = f"*Volume:* {volume}   {spark}   *Z-Score:* {z_score:.2f}" if spark else f"*Volume:* {volume} articles   *Z-Score:* {z_score:.2f}"
+    tone_line = f"*Sentiment (7d):* `{tone_spark}` {tone_arrow}  {current_tone:+.1f}" if tone_spark else ""
     slack_url = _get_secret("slack_webhook_url")
     payload = {
         "blocks": [
@@ -833,7 +889,7 @@ def _handle_spike(
             },
             {
                 "type": "section",
-                "text": {"type": "mrkdwn", "text": vol_line},
+                "text": {"type": "mrkdwn", "text": "\n".join(filter(None, [vol_line, tone_line]))},
             },
             {
                 "type": "section",
@@ -872,7 +928,7 @@ def _handle_spike(
         html_body = f"""\
 <h2>&#x1F6A8; Spike Detected: {keyword}</h2>
 <p><strong>Volume:</strong> {volume} articles &nbsp;&nbsp; <strong>Z-Score:</strong> {z_score:.2f}</p>
-{"<p><strong>Trend:</strong> " + spark + "</p>" if spark else ""}
+{"<p><strong>Volume trend:</strong> <code>" + spark + "</code> &nbsp;&nbsp; <strong>Sentiment (7d):</strong> <code>" + tone_spark + "</code> " + tone_arrow + " " + f"{current_tone:+.1f}" + "</p>" if spark or tone_spark else ""}
 <p><strong>Summary:</strong><br>{summary}</p>
 <h3>Sources</h3>
 <ul>
