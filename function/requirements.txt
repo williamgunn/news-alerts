@@ -1,5 +1,6 @@
 functions-framework
 google-cloud-bigquery
+db_dtypes
 google-cloud-secret-manager
 google-genai
 exa-py
