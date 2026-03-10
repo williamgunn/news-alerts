@@ -830,7 +830,7 @@ def _handle_spike(
         "full-text articles published during this spike window and synthesize a single, "
         "accurate, declarative sentence explaining WHY this is trending.\n\n"
         "Guidelines:\n"
-        "1. Start your sentence with 'News is trending because...'\n"
+        "1. Start directly with the narrative — do not use a preamble like 'News is trending because...'.\n"
         "2. Focus on the specific actions, announcements, or events driving the coverage.\n"
         "3. Avoid vague attribution like 'various outlets report'.\n"
         "4. Synthesize facts across multiple articles if they are reporting the same event.\n"
