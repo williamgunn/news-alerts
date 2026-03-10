@@ -174,10 +174,28 @@ resource "google_bigquery_table" "article_log" {
       description = "V2Locations from GDELT"
     },
     {
-      name        = "topics"
+      name        = "profile"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Ingestion profile name (e.g. ai_news, ai_companies, ai_safety)"
+    },
+    {
+      name        = "primarily_about"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Entity this article is primarily about (Gemini-classified)"
+    },
+    {
+      name        = "entities_mentioned"
       type        = "STRING"
       mode        = "REPEATED"
-      description = "Gemini-classified topic labels (e.g. ai safety, ai policy)"
+      description = "All entities mentioned in this article (Gemini-classified)"
+    },
+    {
+      name        = "topic"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Profile topic label (e.g. ai companies, ai safety)"
     }
   ])
 }
@@ -282,10 +300,12 @@ resource "null_resource" "function_build" {
     curated_domains  = filemd5("${path.module}/../deduplicated_domains.csv")
     # Report profiles and keyword files — add a new entry here whenever a
     # new profile or keywords file is added so Terraform redeploys the function.
-    profile_competitors = filemd5("${path.module}/../profiles/competitors.toml")
-    profile_ai_safety   = filemd5("${path.module}/../profiles/ai_safety.toml")
-    kw_competitors      = filemd5("${path.module}/../keywords/competitors.txt")
-    kw_ai_safety        = filemd5("${path.module}/../keywords/ai_safety.txt")
+    profile_ai_news      = filemd5("${path.module}/../profiles/ai_news.toml")
+    profile_ai_companies = filemd5("${path.module}/../profiles/ai_companies.toml")
+    profile_ai_safety    = filemd5("${path.module}/../profiles/ai_safety.toml")
+    kw_ai_news           = filemd5("${path.module}/../keywords/ai_news.txt")
+    kw_ai_companies      = filemd5("${path.module}/../keywords/ai_companies.txt")
+    kw_ai_safety         = filemd5("${path.module}/../keywords/ai_safety.txt")
   }
 
   provisioner "local-exec" {

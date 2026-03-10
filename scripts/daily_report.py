@@ -49,13 +49,13 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROFILES_DIR = _PROJECT_ROOT / "profiles"
 
 
-def load_profile(name: str) -> tuple[list[str], dict]:
+def load_profile(name: str) -> tuple[list[str], dict, list[str]]:
     """Load a report profile by name.
 
     Returns:
-        keywords: list of keyword strings to query from article_log
-        entity_config: dict mapping display name -> list of search terms,
-                       ready to pass to news_analytics.get_entity_metrics()
+        keywords: list of keyword strings (from keywords_file)
+        entity_config: dict mapping display name -> list of search terms
+        email_recipients: list of email addresses
     """
     path = PROFILES_DIR / f"{name}.toml"
     if not path.exists():
@@ -78,10 +78,9 @@ def load_profile(name: str) -> tuple[list[str], dict]:
         raise ValueError(f"keywords_file '{keywords_file}' is empty.")
 
     entity_config: dict[str, list[str]] = config.get("entities", {})
-    context_regex: str | None = config.get("context_regex")
     email_recipients: list[str] = config.get("email_recipients", [])
 
-    return keywords, entity_config, context_regex, email_recipients
+    return keywords, entity_config, email_recipients
 
 
 # ---------------------------------------------------------------------------
@@ -94,9 +93,10 @@ SELECT
   v2_tone, v2_persons, v2_organizations, v2_themes, v2_locations,
   discovered_at
 FROM `{project}.{dataset}.article_log`
-WHERE keyword = @keyword
+WHERE profile = @profile_name
   AND discovered_at >= @day_start
   AND discovered_at < @day_end
+  {entity_filter_clause}
 ORDER BY discovered_at DESC
 """
 
@@ -106,9 +106,10 @@ SELECT
   COUNT(DISTINCT url) AS article_count,
   AVG(SAFE_CAST(SPLIT(v2_tone, ',')[OFFSET(0)] AS FLOAT64)) AS avg_tone
 FROM `{project}.{dataset}.article_log`
-WHERE keyword IN UNNEST(@keywords)
+WHERE profile = @profile_name
   AND discovered_at >= @week_start
   AND discovered_at < @day_end
+  {entity_filter_clause}
 GROUP BY day
 ORDER BY day
 """
@@ -203,27 +204,35 @@ def parse_v2_tone(raw: str | None) -> float | None:
 
 def load_articles_from_log(
     bq_client: bigquery.Client,
-    keyword: str,
+    profile_name: str,
     report_date: datetime.date,
+    entity_filter: bool = False,
 ) -> list[dict]:
-    """Load articles for a given date from article_log."""
+    """Load articles for a given date from article_log.
+
+    profile_name: filters by the profile column.
+    entity_filter: if True, adds AND primarily_about IS NOT NULL to exclude
+                   articles not classified as primarily about a tracked entity.
+    """
     day_start = datetime.datetime.combine(
         report_date, datetime.time.min, tzinfo=datetime.timezone.utc
     )
     day_end = day_start + datetime.timedelta(days=1)
 
+    entity_filter_clause = "AND primarily_about IS NOT NULL" if entity_filter else ""
     sql = ARTICLE_LOG_QUERY.format(
-        project=PROJECT_ID, dataset=DATASET_ID
+        project=PROJECT_ID, dataset=DATASET_ID,
+        entity_filter_clause=entity_filter_clause,
     )
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
-            bigquery.ScalarQueryParameter("keyword", "STRING", keyword),
+            bigquery.ScalarQueryParameter("profile_name", "STRING", profile_name),
             bigquery.ScalarQueryParameter("day_start", "TIMESTAMP", day_start),
             bigquery.ScalarQueryParameter("day_end", "TIMESTAMP", day_end),
         ]
     )
 
-    print(f"  Loading articles from article_log for {report_date}...", file=sys.stderr)
+    print(f"  Loading articles from article_log for {report_date} [{profile_name}]...", file=sys.stderr)
     articles = []
     for row in bq_client.query(sql, job_config=job_config).result():
         title = html.unescape(row.title) if row.title else None
@@ -563,8 +572,9 @@ def sparkline(values: list[float], *, min_val: float | None = None) -> str:
 
 def compute_sparklines(
     bq_client: bigquery.Client,
-    keywords: list[str],
+    profile_name: str,
     report_date: datetime.date,
+    entity_filter: bool = False,
 ) -> tuple[str, str, float | None, float | None]:
     """Compute 7-day daily volume and sentiment sparklines plus day-over-day
     percent changes.
@@ -576,10 +586,14 @@ def compute_sparklines(
         tzinfo=datetime.timezone.utc,
     )
     week_start = day_end - datetime.timedelta(days=7)
-    sql = DAILY_STATS_QUERY.format(project=PROJECT_ID, dataset=DATASET_ID)
+    entity_filter_clause = "AND primarily_about IS NOT NULL" if entity_filter else ""
+    sql = DAILY_STATS_QUERY.format(
+        project=PROJECT_ID, dataset=DATASET_ID,
+        entity_filter_clause=entity_filter_clause,
+    )
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
-            bigquery.ArrayQueryParameter("keywords", "STRING", keywords),
+            bigquery.ScalarQueryParameter("profile_name", "STRING", profile_name),
             bigquery.ScalarQueryParameter("week_start", "TIMESTAMP", week_start),
             bigquery.ScalarQueryParameter("day_end", "TIMESTAMP", day_end),
         ]
@@ -718,28 +732,25 @@ def run_report_for_profile(
 
     Returns the formatted report string (for CLI output / file writing).
     """
-    keywords, entity_config, context_filter, email_recipients = load_profile(profile_name)
+    keywords, entity_config, email_recipients = load_profile(profile_name)
     print(f"[{profile_name}] keywords: {keywords}")
+    has_entities = bool(entity_config)
 
-    # Fetch and deduplicate articles across all profile keywords
-    seen_urls: set[str] = set()
-    all_articles: list[dict] = []
-    for keyword in keywords:
-        for a in load_articles_from_log(bq_client, keyword, report_date):
-            if a["url"] not in seen_urls:
-                seen_urls.add(a["url"])
-                all_articles.append(a)
+    # Fetch articles for this profile (entity_filter=True for entity profiles)
+    all_articles = load_articles_from_log(bq_client, profile_name, report_date, entity_filter=has_entities)
 
     if not all_articles:
         print(f"[{profile_name}] No articles found for {report_date}")
         return ""
 
     with_text = sum(1 for a in all_articles if a.get("exa_text"))
-    print(f"[{profile_name}] {len(all_articles)} unique articles ({with_text} with full text)")
+    print(f"[{profile_name}] {len(all_articles)} articles ({with_text} with full text)")
 
     ranked_articles = _rank_articles(all_articles)
     aggregates = aggregate_data(all_articles)
-    volume_spark, tone_spark, volume_pct_change, tone_pct_change = compute_sparklines(bq_client, keywords, report_date)
+    volume_spark, tone_spark, volume_pct_change, tone_pct_change = compute_sparklines(
+        bq_client, profile_name, report_date, entity_filter=has_entities
+    )
 
     if gemini_client is None:
         narrative = "(Gemini narrative skipped)"
@@ -750,7 +761,7 @@ def run_report_for_profile(
         )
 
     print(f"[{profile_name}] Fetching entity metrics...")
-    entity_df = news_analytics.get_entity_metrics(bq_client, entity_config, days=1, context_filter=context_filter)
+    entity_df = news_analytics.get_entity_metrics(bq_client, entity_config, days=1)
     if not entity_df.empty:
         entity_df = news_analytics.calculate_share_of_voice(entity_df)
 
@@ -790,9 +801,8 @@ def main():
     parser.add_argument(
         "--profile",
         type=str,
-        default="competitors",
-        help="Report profile name (default: 'competitors'). Loads keywords and "
-             "entity config from profiles/<name>.toml.",
+        default="ai_news",
+        help="Report profile name (default: 'ai_news'). Loads config from profiles/<name>.toml.",
     )
     parser.add_argument(
         "--date",

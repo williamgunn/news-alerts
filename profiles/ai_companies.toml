@@ -1,8 +1,10 @@
-# Daily report profile: AI competitors
-# Keywords are loaded from the file below (one per line).
-keywords_file = "keywords/competitors.txt"
+# Daily report profile: AI companies (entity-filtered)
+# Only articles that Gemini classifies as primarily about one of the
+# listed entities are ingested. Spike detection fires per entity and
+# as a topic rollup.
+keywords_file = "keywords/ai_companies.txt"
+topic = "ai companies"
 email_recipients = ["william.gunn@gmail.com"]
-tranco_rank_limit = 5000
 
 [entities]
 OpenAI     = ["openai", "chatgpt", "gpt-4", "gpt-4o", "gpt-5", "dall-e 3"]

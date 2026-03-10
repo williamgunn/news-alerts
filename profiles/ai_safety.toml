@@ -1,16 +1,14 @@
-# Daily report profile: AI safety & governance organisations
+# Daily report profile: AI safety & governance organisations (entity-filtered)
+# Only articles that Gemini classifies as primarily about one of the
+# listed entities are ingested. Spike detection fires per entity and
+# as a topic rollup.
 keywords_file = "keywords/ai_safety.txt"
+topic = "ai safety"
 email_recipients = ["william.gunn@gmail.com"]
-spike_topics = ["ai safety", "ai policy"]
-tranco_rank_limit = 5000
-
-# Required context: suppress false positives for terms that are ambiguous outside
-# the AI domain (e.g. "stop ai" in Italian, "cais" in Portuguese).
-context_regex = "(artificial intelligence|machine learning|ai safety|ai policy|language model|llm|chatbot|openai|anthropic|deepmind|generative ai|neural network)"
 
 [entities]
-PauseAI                        = ["pauseai", "pause ai"]
-StopAI                         = ["stopai", "stop ai"]
-"Governance AI"                = ["governance ai", "ai governance institute"]
-"Center for AI Safety"         = ["center for ai safety", "cais"]
+PauseAI                            = ["pauseai", "pause ai"]
+StopAI                             = ["stopai", "stop ai"]
+"Governance AI"                    = ["governance ai", "ai governance institute"]
+"Center for AI Safety"             = ["center for ai safety", "cais"]
 "Center for AI and Digital Policy" = ["center for ai and digital policy", "caidp"]
