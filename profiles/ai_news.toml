@@ -1,4 +1,4 @@
 # Daily report profile: broad AI news (no entity filtering)
 # All articles matching the keyword are ingested and tracked.
 keywords_file = "keywords/ai_news.txt"
-email_recipients = ["william.gunn@gmail.com"]
+email_recipients = ["william.gunn@gmail.com", "david@evitable.com"]
