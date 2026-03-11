@@ -171,7 +171,7 @@ WITH gdelt_raw AS (
     AND (
       REGEXP_CONTAINS(REGEXP_EXTRACT(Extras, r'<PAGE_TITLE>(.*?)</PAGE_TITLE>'), r'(?i){keyword_regex}')
       OR REGEXP_CONTAINS(DocumentIdentifier, r'(?i){keyword_regex}')
-      OR REGEXP_CONTAINS(V2Themes, r'{theme_regex}')
+      {theme_clause}
     )
     {domain_filter}
 ),
@@ -327,12 +327,22 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
 
     domain_filter = build_blocked_url_filter_sql()
 
+    # For the broad "artificial intelligence" keyword, use the full AI regex + theme
+    # check. For specific org/topic keywords, search for the keyword literally so
+    # GDELT returns articles that mention the org by name in the title or URL.
+    if keyword == "artificial intelligence":
+        gdelt_keyword_regex = AI_KEYWORD_REGEX
+        theme_clause = f"OR REGEXP_CONTAINS(V2Themes, r'{AI_THEME_REGEX}')"
+    else:
+        gdelt_keyword_regex = re.escape(keyword)
+        theme_clause = ""
+
     gdelt_sql = GDELT_INGEST_QUERY.format(
         partition_date=partition_date,
         window_start_int=window_start_int,
         window_end_int=window_end_int,
-        keyword_regex=AI_KEYWORD_REGEX,
-        theme_regex=AI_THEME_REGEX,
+        keyword_regex=gdelt_keyword_regex,
+        theme_clause=theme_clause,
         domain_filter=domain_filter,
         project=PROJECT_ID,
         dataset=DATASET_ID,
