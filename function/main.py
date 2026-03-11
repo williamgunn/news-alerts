@@ -50,6 +50,7 @@ DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 SPIKE_Z_THRESHOLD = 4.0
 SPIKE_MIN_VOLUME = 5
 SPIKE_COOLDOWN_HOURS = 3
+SPIKE_MIN_BASELINE_HOURS = 8  # require at least this many hourly data points in baseline
 
 ARTICLE_LOG_TABLE = "article_log"
 SPIKE_LOG_TABLE = "spike_log"
@@ -216,7 +217,8 @@ WITH hourly AS (
 )
 SELECT
   AVG(article_count) AS mean_count,
-  STDDEV(article_count) AS stddev_count
+  STDDEV(article_count) AS stddev_count,
+  COUNT(*) AS hourly_data_points
 FROM hourly
 """
 
@@ -729,13 +731,21 @@ def _check_spike_for_filter(
         project=PROJECT_ID, dataset=DATASET_ID, table=ARTICLE_LOG_TABLE,
         filter_clause=filter_clause,
     )
-    mean_count, stddev_count = 0.0, 0.0
+    mean_count, stddev_count, baseline_hours = 0.0, 0.0, 0
     for row in bq_client.query(baseline_sql, job_config=_make_params([
         bigquery.ScalarQueryParameter("baseline_start", "TIMESTAMP", baseline_start),
         bigquery.ScalarQueryParameter("baseline_end", "TIMESTAMP", baseline_end),
     ])).result():
         mean_count = row.mean_count or 0.0
         stddev_count = row.stddev_count or 0.0
+        baseline_hours = row.hourly_data_points or 0
+
+    if baseline_hours < SPIKE_MIN_BASELINE_HOURS:
+        print(
+            f"[{profile.name}/{label}] spike check skipped — insufficient baseline "
+            f"({baseline_hours}/{SPIKE_MIN_BASELINE_HOURS} hourly data points)"
+        )
+        return
 
     if stddev_count > 0:
         z_score = (current_count - mean_count) / stddev_count
@@ -744,7 +754,7 @@ def _check_spike_for_filter(
 
     print(
         f"[{profile.name}/{label}] spike check: count={current_count} mean={mean_count:.1f} "
-        f"std={stddev_count:.1f} z={z_score:.2f}"
+        f"std={stddev_count:.1f} z={z_score:.2f} baseline_hours={baseline_hours}"
     )
 
     if z_score > SPIKE_Z_THRESHOLD and current_count > SPIKE_MIN_VOLUME:
