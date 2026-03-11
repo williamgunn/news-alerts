@@ -7,8 +7,35 @@ topic = "ai safety"
 email_recipients = ["william.gunn@gmail.com"]
 
 [entities]
+# --- Advocacy / campaigning ---
 PauseAI                            = ["pauseai", "pause ai"]
 StopAI                             = ["stopai", "stop ai"]
-"Governance AI"                    = ["governance ai", "ai governance institute"]
+
+# --- Research labs ---
+MIRI                               = ["machine intelligence research institute", "miri"]
+"Future of Life Institute"         = ["future of life institute", "fli"]
+METR                               = ["metr", "model evaluation and threat research", "arc evals"]
+"Apollo Research"                  = ["apollo research"]
+"Redwood Research"                 = ["redwood research"]
+CHAI                               = ["center for human-compatible ai", "chai", "human-compatible ai"]
+
+# --- Policy / governance institutes ---
+"AI Now Institute"                 = ["ai now institute", "ainow"]
+"Partnership on AI"                = ["partnership on ai"]
+"Georgetown CSET"                  = ["georgetown cset", "center for security and emerging technology", "cset"]
+"Centre for Governance of AI"      = ["centre for governance of ai", "center for governance of ai", "govai"]
+"Ada Lovelace Institute"           = ["ada lovelace institute"]
+"AI Policy Institute"              = ["ai policy institute", "aipi"]
+AlgorithmWatch                     = ["algorithmwatch"]
+"AI Governance Institute"          = ["governance ai", "ai governance institute"]
 "Center for AI Safety"             = ["center for ai safety", "cais"]
 "Center for AI and Digital Policy" = ["center for ai and digital policy", "caidp"]
+
+# --- Government safety bodies ---
+"UK AI Safety Institute"           = ["uk ai safety institute", "uk aisi", "ai security institute"]
+"US AI Safety Institute"           = ["us ai safety institute", "nist aisi", "nist ai safety"]
+"EU AI Office"                     = ["eu ai office", "european ai office"]
+
+# --- Other ---
+"Gladstone AI"                     = ["gladstone ai"]
+"Epoch AI"                         = ["epoch ai", "epochai"]
