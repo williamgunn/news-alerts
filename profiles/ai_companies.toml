@@ -5,9 +5,11 @@
 keywords_file = "keywords/ai_companies.txt"
 topic = "ai companies"
 email_recipients = ["william.gunn@gmail.com"]
+slack_spike_webhook_secret = "slack_webhook_url"
+slack_report_webhook_secret = "slack_webhook_url"
 
 [entities]
-OpenAI     = ["openai", "chatgpt", "gpt-4", "gpt-4o", "gpt-5", "dall-e 3"]
+OpenAI     = ["openai", "chatgpt", "gpt-4", "gpt-4o", "gpt-5", "dall-e 3", "Open AI"]
 Anthropic  = ["anthropic", "claude 3", "claude 3.5", "claude 4", "claude opus", "claude sonnet", "claude haiku"]
-Google     = ["google deepmind", "google gemini", "gemini 1.5", "gemini 2", "gemini 3", "gemma", "imagen 3", "imagen 4", "veo"]
+Google     = ["google deepmind", "google gemini", "gemini 1.5", "gemini 2", "gemini 3", "gemma", "imagen 3", "imagen 4", "veo", "nano banana"]
 xAI        = ["xai", "grok", "grok 2", "grok 3", "grok 4"]

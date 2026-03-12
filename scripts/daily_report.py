@@ -28,7 +28,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import news_analytics
 from scripts.news_analytics import CURATED_DOMAIN_RANKS, GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL, GEMINI_LOCATION
 from scripts.postmark import send_email as postmark_send_email
-from scripts.slack_notify import post_slack_blocks
+from scripts.slack_notify import get_webhook_url, post_slack_blocks
 
 from google.cloud import bigquery
 from google import genai
@@ -79,8 +79,9 @@ def load_profile(name: str) -> tuple[list[str], dict, list[str]]:
 
     entity_config: dict[str, list[str]] = config.get("entities", {})
     email_recipients: list[str] = config.get("email_recipients", [])
+    slack_report_webhook_secret: str | None = config.get("slack_report_webhook_secret", "slack_webhook_url")
 
-    return keywords, entity_config, email_recipients
+    return keywords, entity_config, email_recipients, slack_report_webhook_secret
 
 
 # ---------------------------------------------------------------------------
@@ -444,6 +445,7 @@ def send_daily_report_slack(
     aggregates: dict,
     narrative: str,
     articles: list[dict],
+    webhook_url: str,
     entity_df=None,
     volume_spark: str = "",
     tone_spark: str = "",
@@ -541,7 +543,7 @@ def send_daily_report_slack(
         "elements": [{"type": "mrkdwn", "text": "Powered by News Alert Bot"}],
     })
 
-    post_slack_blocks(blocks)
+    post_slack_blocks(blocks, webhook_url)
 
 
 # ---------------------------------------------------------------------------
@@ -732,7 +734,7 @@ def run_report_for_profile(
 
     Returns the formatted report string (for CLI output / file writing).
     """
-    keywords, entity_config, email_recipients = load_profile(profile_name)
+    keywords, entity_config, email_recipients, slack_report_webhook_secret = load_profile(profile_name)
     print(f"[{profile_name}] keywords: {keywords}")
     has_entities = bool(entity_config)
 
@@ -765,12 +767,18 @@ def run_report_for_profile(
     if not entity_df.empty:
         entity_df = news_analytics.calculate_share_of_voice(entity_df)
 
-    print(f"[{profile_name}] Sending Slack notification...")
-    send_daily_report_slack(
-        report_date, profile_name, aggregates, narrative, ranked_articles, entity_df,
-        volume_spark=volume_spark, tone_spark=tone_spark,
-        volume_pct_change=volume_pct_change, tone_pct_change=tone_pct_change,
-    )
+    if slack_report_webhook_secret:
+        print(f"[{profile_name}] Sending Slack notification...")
+        webhook_url = get_webhook_url(slack_report_webhook_secret)
+        send_daily_report_slack(
+            report_date, profile_name, aggregates, narrative, ranked_articles,
+            webhook_url=webhook_url,
+            entity_df=entity_df,
+            volume_spark=volume_spark, tone_spark=tone_spark,
+            volume_pct_change=volume_pct_change, tone_pct_change=tone_pct_change,
+        )
+    else:
+        print(f"[{profile_name}] No report webhook configured — skipping Slack notification")
 
     if email_recipients:
         print(f"[{profile_name}] Sending email to {len(email_recipients)} recipient(s)...")

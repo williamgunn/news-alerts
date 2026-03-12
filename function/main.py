@@ -79,6 +79,8 @@ class ProfileConfig:
     topic: str | None
     entities: dict[str, list[str]]
     email_recipients: list[str]
+    slack_spike_webhook_secret: str | None = "slack_webhook_url"
+    slack_report_webhook_secret: str | None = "slack_webhook_url"
 
 
 def _load_profiles() -> list[ProfileConfig]:
@@ -109,6 +111,8 @@ def _load_profiles() -> list[ProfileConfig]:
             topic=config.get("topic"),
             entities=config.get("entities", {}),
             email_recipients=config.get("email_recipients", []),
+            slack_spike_webhook_secret=config.get("slack_spike_webhook_secret", "slack_webhook_url"),
+            slack_report_webhook_secret=config.get("slack_report_webhook_secret", "slack_webhook_url"),
         ))
 
     return profiles
@@ -426,6 +430,24 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
     # Store to article_log
     _save_articles(keyword, profile, new_articles, exa_texts, entity_classifications)
 
+    # Extract bylines and upsert to media_contacts
+    _byline_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        _byline_future = _byline_exec.submit(
+            _extract_bylines, new_articles, exa_texts, _get_gemini_client()
+        )
+        bylines = _byline_future.result(timeout=60)
+        found = sum(1 for v in bylines.values() if v.get("author_name"))
+        print(f"[{profile.name}/{keyword}] Byline extraction: {found}/{len(new_articles)} articles with author")
+        if bylines:
+            _upsert_media_contacts(profile.name, now_utc, new_articles, bylines)
+    except concurrent.futures.TimeoutError:
+        print(f"[{profile.name}/{keyword}] Byline extraction timed out (non-fatal)")
+    except Exception as exc:
+        print(f"[{profile.name}/{keyword}] Byline extraction error (non-fatal): {exc}")
+    finally:
+        _byline_exec.shutdown(wait=False)
+
 
 def _get_existing_urls(profile: ProfileConfig) -> set[str]:
     """Return URLs already logged for this profile in the last 3 days."""
@@ -626,6 +648,143 @@ def _save_articles(
         print(f"Article log insert errors: {errors}")
     else:
         print(f"[{profile.name}/{keyword}] Logged {len(rows)} articles")
+
+
+# ---------------------------------------------------------------------------
+# Byline extraction & media contacts
+# ---------------------------------------------------------------------------
+
+def _extract_bylines(
+    articles: list[dict],
+    exa_texts: dict[str, str],
+    gemini_client,
+) -> dict[str, dict]:
+    """Extract author name and publication from article text using Gemini.
+
+    Returns {url: {"author_name": str|None, "publication": str|None}}
+    Only includes entries where author_name was found.
+    """
+    if not articles:
+        return {}
+
+    result: dict[str, dict] = {}
+    CHUNK_SIZE = 30
+
+    for chunk_start in range(0, len(articles), CHUNK_SIZE):
+        chunk = articles[chunk_start:chunk_start + CHUNK_SIZE]
+        items = []
+        for i, a in enumerate(chunk):
+            text = exa_texts.get(a["url"], "")
+            snippet = ((a.get("title") or "") + " " + text)[:1200].strip()
+            items.append(f"{i + 1}. TITLE: {a.get('title', '')}\nSOURCE: {a.get('domain', '')}\nTEXT:\n{snippet}")
+
+        prompt = (
+            "Extract byline information from each article.\n\n"
+            "For each article return:\n"
+            "- author_name: full name of the byline author, or null if not found\n"
+            "- publication: the publication name (e.g. 'The Verge', 'Reuters'), or null\n\n"
+            "Only extract named human authors. Ignore wire service bylines like 'AP', "
+            "'Reuters', 'The Canadian Press', 'Staff', 'Editorial Team', etc.\n\n"
+            "Return a JSON array, one object per article:\n"
+            '[{"index": 1, "author_name": "Jane Smith", "publication": "The Verge"}, '
+            '{"index": 2, "author_name": null, "publication": "Reuters"}, ...]\n\n'
+            "Articles:\n\n" + "\n\n---\n\n".join(items)
+        )
+
+        try:
+            response = gemini_client.models.generate_content(
+                model=GEMINI_FLASH_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    max_output_tokens=2048,
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                    thinking_config=types.ThinkingConfig(thinking_budget=0),
+                ),
+            )
+            for item in json.loads(response.text):
+                idx = item.get("index", 0) - 1
+                if 0 <= idx < len(chunk):
+                    author_name = item.get("author_name")
+                    if author_name:
+                        url = chunk[idx]["url"]
+                        result[url] = {
+                            "author_name": author_name,
+                            "publication": item.get("publication"),
+                        }
+        except Exception as exc:
+            print(f"Byline extraction error for chunk at {chunk_start} (non-fatal): {exc}")
+
+    return result
+
+
+MEDIA_CONTACTS_MERGE = """
+MERGE `{project}.{dataset}.media_contacts_{profile}` AS T
+USING (SELECT @author_name AS author_name, @publication AS publication,
+              @article_url AS article_url, @article_title AS article_title,
+              @now_ts AS now_ts) AS S
+ON T.author_name = S.author_name
+   AND COALESCE(T.publication, '') = COALESCE(S.publication, '')
+WHEN MATCHED THEN
+  UPDATE SET
+    last_seen_at  = S.now_ts,
+    article_count = T.article_count + 1,
+    article_url   = S.article_url,
+    article_title = S.article_title
+WHEN NOT MATCHED THEN
+  INSERT (author_name, publication, article_url, article_title,
+          first_seen_at, last_seen_at, article_count)
+  VALUES (S.author_name, S.publication, S.article_url, S.article_title,
+          S.now_ts, S.now_ts, 1)
+"""
+
+
+def _upsert_media_contacts(
+    profile_name: str,
+    now_utc: datetime.datetime,
+    articles: list[dict],
+    bylines: dict[str, dict],
+):
+    """Upsert journalists into media_contacts_{profile_name}.
+
+    Deduplicates by (author_name, publication) within the batch so that
+    a journalist appearing in multiple articles in the same ingest window
+    counts as a single sighting.
+    """
+    # Build a map: (author_name, publication) -> first matching article
+    seen: dict[tuple, dict] = {}
+    for a in articles:
+        b = bylines.get(a["url"])
+        if not b or not b.get("author_name"):
+            continue
+        key = (b["author_name"], b.get("publication") or "")
+        if key not in seen:
+            seen[key] = {"article": a, "byline": b}
+
+    if not seen:
+        return
+
+    sql = MEDIA_CONTACTS_MERGE.format(
+        project=PROJECT_ID, dataset=DATASET_ID, profile=profile_name
+    )
+    now_iso = now_utc.isoformat()
+
+    for (author_name, _), entry in seen.items():
+        a = entry["article"]
+        b = entry["byline"]
+        job_config = bigquery.QueryJobConfig(query_parameters=[
+            bigquery.ScalarQueryParameter("author_name", "STRING", author_name),
+            bigquery.ScalarQueryParameter("publication", "STRING", b.get("publication")),
+            bigquery.ScalarQueryParameter("article_url", "STRING", a["url"]),
+            bigquery.ScalarQueryParameter("article_title", "STRING", a.get("title")),
+            bigquery.ScalarQueryParameter("now_ts", "TIMESTAMP", now_iso),
+        ])
+        try:
+            bq_client.query(sql, job_config=job_config).result()
+        except Exception as exc:
+            print(f"media_contacts upsert error for '{author_name}' (non-fatal): {exc}")
+
+    print(f"[{profile_name}] Upserted {len(seen)} journalist(s) into media_contacts_{profile_name}")
 
 
 # ---------------------------------------------------------------------------
@@ -946,7 +1105,10 @@ def _handle_spike(
     source_links = "\n".join(f"• <{a['url']}|{a['title']}>" for a in articles)
     vol_line = f"*Volume:* {volume}   {spark}   *Z-Score:* {z_score:.2f}" if spark else f"*Volume:* {volume} articles   *Z-Score:* {z_score:.2f}"
     tone_line = f"*Sentiment (7d):* `{tone_spark}` {tone_arrow}  {current_tone:+.1f}" if tone_spark else ""
-    slack_url = _get_secret("slack_webhook_url")
+    if not profile.slack_spike_webhook_secret:
+        print(f"[{profile.name}/{label}] No spike webhook configured — skipping Slack alert")
+        return
+    slack_url = _get_secret(profile.slack_spike_webhook_secret)
     payload = {
         "blocks": [
             {

@@ -254,6 +254,108 @@ resource "google_bigquery_table" "spike_log" {
 }
 
 # -----------------------------------------------------------------------------
+# Media Contacts tables (one per profile)
+# -----------------------------------------------------------------------------
+
+locals {
+  media_contact_profiles = toset(["ai_news", "ai_companies", "ai_safety"])
+}
+
+resource "google_bigquery_table" "media_contacts" {
+  for_each = local.media_contact_profiles
+
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "media_contacts_${each.key}"
+  deletion_protection = false
+
+  # Allow enrichment columns to be added later without Terraform recreating the table.
+  lifecycle {
+    ignore_changes = [schema]
+  }
+
+  schema = jsonencode([
+    {
+      name        = "author_name"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Journalist's full name as extracted from the article byline"
+    },
+    {
+      name        = "publication"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Publication name (e.g. The Verge, Reuters)"
+    },
+    {
+      name        = "article_url"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "URL of the most recent article seen from this journalist"
+    },
+    {
+      name        = "article_title"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Title of the most recent article seen from this journalist"
+    },
+    {
+      name        = "first_seen_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When this journalist was first seen covering this profile topic"
+    },
+    {
+      name        = "last_seen_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When this journalist was most recently seen covering this profile topic"
+    },
+    {
+      name        = "article_count"
+      type        = "INT64"
+      mode        = "REQUIRED"
+      description = "Number of articles seen from this journalist on this profile topic"
+    },
+    {
+      name        = "email"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Contact email (from enrichment)"
+    },
+    {
+      name        = "twitter_handle"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Twitter/X handle (from enrichment)"
+    },
+    {
+      name        = "linkedin_url"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "LinkedIn profile URL (from enrichment)"
+    },
+    {
+      name        = "muck_rack_url"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Muck Rack profile URL (from enrichment)"
+    },
+    {
+      name        = "bio"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Short journalist bio (from enrichment)"
+    },
+    {
+      name        = "enriched_at"
+      type        = "TIMESTAMP"
+      mode        = "NULLABLE"
+      description = "When this record was last enriched from external sources"
+    }
+  ])
+}
+
+# -----------------------------------------------------------------------------
 # Service Account & IAM
 # -----------------------------------------------------------------------------
 

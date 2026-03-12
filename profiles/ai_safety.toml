@@ -5,6 +5,8 @@
 keywords_file = "keywords/ai_safety.txt"
 topic = "ai safety"
 email_recipients = ["william.gunn@gmail.com"]
+slack_spike_webhook_secret = "slack_webhook_url"
+slack_report_webhook_secret = "slack_webhook_url"
 
 [entities]
 # --- Advocacy / campaigning ---
