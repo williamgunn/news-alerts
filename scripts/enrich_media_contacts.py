@@ -21,12 +21,20 @@ Two enrichment passes, selected with --source:
       4. Uses Gemini to extract contact fields
       5. Updates only NULL fields (never overwrites existing data)
 
+  hunter
+    For journalists missing email, ordered by Tranco rank (top-tier outlets first):
+      1. Calls Hunter.io email-finder API with first_name, last_name, domain
+      2. Accepts results with confidence score >= 70
+      3. Updates email only via COALESCE (never overwrites existing)
+
 Deduplicates across profiles: each journalist is fetched once and written
 to every table they appear in.
 
 Usage:
     python scripts/enrich_media_contacts.py
     python scripts/enrich_media_contacts.py --source muckrack
+    python scripts/enrich_media_contacts.py --source hunter
+    python scripts/enrich_media_contacts.py --source hunter --limit 50
     python scripts/enrich_media_contacts.py --source author_page --limit 50
     python scripts/enrich_media_contacts.py --profile ai_companies --dry-run
 """
@@ -42,6 +50,8 @@ import sys
 import time
 from pathlib import Path
 from urllib.parse import urlparse
+
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -145,6 +155,43 @@ def load_unenriched(
     return [
         {"author_name": r.author_name, "publication": r.publication,
          "article_url": r.article_url, "profiles": list(r.profiles)}
+        for r in bq.query(sql).result()
+    ]
+
+
+def load_hunter_candidates(
+    bq: bigquery.Client,
+    profiles: list[str],
+    limit: int | None,
+) -> list[dict]:
+    """Journalists missing email, ordered by Tranco rank (lower = more prominent)."""
+    union_parts = [f"""
+        SELECT author_name, publication, article_url, '{p}' AS profile
+        FROM `{PROJECT_ID}.{DATASET_ID}.media_contacts_{p}`
+        WHERE email IS NULL AND author_name IS NOT NULL
+    """ for p in profiles]
+    limit_clause = f"LIMIT {limit}" if limit else ""
+    sql = f"""
+    WITH unioned AS ({" UNION ALL ".join(union_parts)}),
+    deduped AS (
+        SELECT author_name, publication,
+               ANY_VALUE(article_url) AS article_url,
+               ARRAY_AGG(DISTINCT profile) AS profiles
+        FROM unioned
+        GROUP BY author_name, publication
+    )
+    SELECT d.author_name, d.publication, d.article_url, d.profiles,
+           COALESCE(t.rank, 999999) AS tranco_rank
+    FROM deduped d
+    LEFT JOIN `{PROJECT_ID}.{DATASET_ID}.tranco_top1m` t
+      ON REGEXP_EXTRACT(d.article_url, r'https?://(?:www\\.)?([^/]+)') = t.domain
+    ORDER BY tranco_rank ASC, d.author_name
+    {limit_clause}
+    """
+    return [
+        {"author_name": r.author_name, "publication": r.publication,
+         "article_url": r.article_url, "profiles": list(r.profiles),
+         "tranco_rank": r.tranco_rank}
         for r in bq.query(sql).result()
     ]
 
@@ -314,6 +361,14 @@ WHERE author_name = @author_name
   AND COALESCE(publication, '') = COALESCE(@publication, '')
 """
 
+# Hunter pass: only writes email, never overwrites existing
+HUNTER_UPDATE_SQL = """
+UPDATE `{project}.{dataset}.media_contacts_{profile}`
+SET email = COALESCE(email, @email)
+WHERE author_name = @author_name
+  AND COALESCE(publication, '') = COALESCE(@publication, '')
+"""
+
 # Muck Rack pass: never overwrites existing non-null values
 MUCKRACK_UPDATE_SQL = """
 UPDATE `{project}.{dataset}.media_contacts_{profile}`
@@ -456,13 +511,178 @@ def run_muckrack_pass(bq, exa, gemini, profiles, limit, dry_run):
     print(f"\nDone. {len(journalists)} total — {found} pages found, {enriched} updated, {skipped} not found")
 
 
+HUNTER_MIN_SCORE = 70
+
+# Syndication/aggregator platforms — the article URL domain doesn't reflect
+# where the journalist actually works; we need the publication domain instead.
+AGGREGATOR_DOMAINS = {
+    "yahoo.com", "msn.com", "apple.news", "news.google.com", "flipboard.com",
+    "feedly.com", "smartnews.com", "ground.news", "github.com",
+}
+
+# Words to strip when converting a publication name to a guessed domain
+_PUB_STRIP = re.compile(
+    r"\b(the|a|an|news|media|digital|online|magazine|weekly|daily|times|post|"
+    r"journal|review|report|business|technology|tech|global|world|national|"
+    r"international|morning|evening|network|channel)\b",
+    re.IGNORECASE,
+)
+
+
+def _publication_to_domain(publication: str | None) -> str | None:
+    """Best-effort: convert a publication name to a domain for Hunter.io lookup.
+
+    Returns a lowercase domain string like 'reuters.com', or None if we can't
+    make a reasonable guess.
+    """
+    if not publication:
+        return None
+    pub = publication.strip()
+
+    # Hard-coded for common outlets where guessing would fail
+    KNOWN = {
+        "reuters": "reuters.com",
+        "ap": "apnews.com", "associated press": "apnews.com",
+        "cnn": "cnn.com", "cnn business": "cnn.com",
+        "bbc": "bbc.com", "bbc news": "bbc.com",
+        "the new york times": "nytimes.com", "new york times": "nytimes.com",
+        "the washington post": "washingtonpost.com", "washington post": "washingtonpost.com",
+        "the wall street journal": "wsj.com", "wall street journal": "wsj.com",
+        "the verge": "theverge.com",
+        "techcrunch": "techcrunch.com",
+        "the information": "theinformation.com",
+        "wired": "wired.com",
+        "ars technica": "arstechnica.com",
+        "mit technology review": "technologyreview.com",
+        "politico": "politico.com",
+        "bloomberg": "bloomberg.com",
+        "fortune": "fortune.com",
+        "fast company": "fastcompany.com",
+        "axios": "axios.com",
+        "semafor": "semafor.com",
+        "the atlantic": "theatlantic.com",
+        "foreign policy": "foreignpolicy.com",
+        "scientific american": "scientificamerican.com",
+        "nature": "nature.com",
+        "science": "science.org",
+        "business insider": "businessinsider.com",
+        "insider": "businessinsider.com",
+        "engadget": "engadget.com",
+        "the guardian": "theguardian.com",
+        "financial times": "ft.com",
+        "nbc news": "nbcnews.com",
+        "abc news": "abcnews.go.com",
+        "cbs news": "cbsnews.com",
+        "time": "time.com",
+        "newsweek": "newsweek.com",
+        "slate": "slate.com",
+        "vox": "vox.com",
+        "yahoo news": None, "yahoo": None, "yahoo.com": None,  # aggregator — no useful domain
+    }
+    key = pub.lower()
+    if key in KNOWN:
+        return KNOWN[key]
+
+    # Generic fallback: strip noise words, collapse to one token, append .com
+    slug = _PUB_STRIP.sub("", pub).strip()
+    slug = re.sub(r"[^a-z0-9]+", "", slug.lower())
+    if len(slug) >= 3:
+        return f"{slug}.com"
+    return None
+
+
+def run_hunter_pass(bq, profiles, limit, dry_run, api_key):
+    journalists = load_hunter_candidates(bq, profiles, limit)
+    print(f"Found {len(journalists)} journalists missing email (ordered by Tranco rank)")
+
+    found = skipped = 0
+    for i, j in enumerate(journalists):
+        name = j["author_name"]
+        pub = j.get("publication") or ""
+        domain = _domain_from_url(j.get("article_url"))
+        rank = j.get("tranco_rank", 999999)
+        rank_str = str(rank) if rank < 999999 else "unranked"
+
+        if not domain or domain in AGGREGATOR_DOMAINS:
+            # Try to derive domain from the publication name instead
+            domain = _publication_to_domain(pub) or domain
+
+        if not domain or domain in AGGREGATOR_DOMAINS:
+            print(f"[{i+1}/{len(journalists)}] SKIP {name} ({pub}) — aggregator or no domain")
+            skipped += 1
+            continue
+
+        parts = name.strip().split()
+        first = parts[0] if parts else ""
+        last = parts[-1] if len(parts) > 1 else ""
+        if not first or not last:
+            print(f"[{i+1}/{len(journalists)}] SKIP {name} — can't parse first/last")
+            skipped += 1
+            continue
+
+        print(f"[{i+1}/{len(journalists)}] {name} ({pub}) domain={domain} rank={rank_str}")
+
+        if dry_run:
+            print(f"    [dry-run] would query Hunter: {first} {last} @ {domain}")
+            continue
+
+        try:
+            resp = requests.get(
+                "https://api.hunter.io/v2/email-finder",
+                params={
+                    "first_name": first,
+                    "last_name": last,
+                    "domain": domain,
+                    "api_key": api_key,
+                },
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                print(f"    Hunter HTTP {resp.status_code}: {resp.text[:200]}")
+                skipped += 1
+                continue
+            data = resp.json().get("data", {}) or {}
+            email = data.get("email")
+            score = data.get("score", 0)
+        except Exception as exc:
+            print(f"    Hunter error: {exc}")
+            skipped += 1
+            continue
+
+        if email and score >= HUNTER_MIN_SCORE:
+            print(f"    email={email} score={score}")
+            found += 1
+            if not dry_run:
+                for profile in j["profiles"]:
+                    sql = HUNTER_UPDATE_SQL.format(
+                        project=PROJECT_ID, dataset=DATASET_ID, profile=profile
+                    )
+                    params = [
+                        bigquery.ScalarQueryParameter("author_name", "STRING", name),
+                        bigquery.ScalarQueryParameter("publication", "STRING", pub or None),
+                        bigquery.ScalarQueryParameter("email", "STRING", email),
+                    ]
+                    try:
+                        bq.query(sql, job_config=bigquery.QueryJobConfig(query_parameters=params)).result()
+                    except Exception as exc:
+                        print(f"    BQ error for {name} in {profile}: {exc}")
+        else:
+            score_str = f"score={score}" if email else "no match"
+            print(f"    No email ({score_str})")
+            skipped += 1
+
+        time.sleep(0.2)
+
+    print(f"\nDone. {len(journalists)} total — {found} emails found, {skipped} skipped/not found")
+
+
 # ---------------------------------------------------------------------------
 # CLI
 # ---------------------------------------------------------------------------
 
 def main():
     parser = argparse.ArgumentParser(description="Enrich media_contacts tables")
-    parser.add_argument("--source", default="author_page", choices=["author_page", "muckrack"],
+    parser.add_argument("--source", default="author_page", choices=["author_page", "muckrack", "hunter"],
                         help="Enrichment source (default: author_page)")
     parser.add_argument("--profile", default=None, help="Single profile (default: all)")
     parser.add_argument("--limit", type=int, default=None, help="Max journalists to process")
@@ -472,13 +692,17 @@ def main():
     profiles = [args.profile] if args.profile else ALL_PROFILES
 
     bq = bigquery.Client(project=PROJECT_ID)
-    exa = Exa(_get_secret("exa_api_key"))
-    gemini = genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
 
-    if args.source == "author_page":
-        run_author_page_pass(bq, exa, gemini, profiles, args.limit, args.dry_run)
+    if args.source == "hunter":
+        api_key = _get_secret("hunter_api_key")
+        run_hunter_pass(bq, profiles, args.limit, args.dry_run, api_key)
     else:
-        run_muckrack_pass(bq, exa, gemini, profiles, args.limit, args.dry_run)
+        exa = Exa(_get_secret("exa_api_key"))
+        gemini = genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
+        if args.source == "author_page":
+            run_author_page_pass(bq, exa, gemini, profiles, args.limit, args.dry_run)
+        else:
+            run_muckrack_pass(bq, exa, gemini, profiles, args.limit, args.dry_run)
 
 
 if __name__ == "__main__":
