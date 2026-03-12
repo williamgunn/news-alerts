@@ -27,31 +27,35 @@ def send_email(
     html_body: str,
     text_body: str,
 ):
-    """Send a transactional email via Postmark. Non-fatal on error."""
+    """Send one individual email per recipient via Postmark. Non-fatal on error."""
     if not recipients:
         return
     try:
         token = _get_token()
-        resp = requests.post(
-            "https://api.postmarkapp.com/email",
-            headers={
-                "X-Postmark-Server-Token": token,
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
-            json={
-                "From": FROM_ADDRESS,
-                "To": ", ".join(recipients),
-                "Subject": subject,
-                "HtmlBody": html_body,
-                "TextBody": text_body,
-                "MessageStream": "outbound",
-            },
-            timeout=10,
-        )
-        if resp.status_code != 200:
-            print(f"Postmark error {resp.status_code}: {resp.text}")
-        else:
-            print(f"Email sent to {len(recipients)} recipient(s) via Postmark")
+        headers = {
+            "X-Postmark-Server-Token": token,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        sent = 0
+        for recipient in recipients:
+            resp = requests.post(
+                "https://api.postmarkapp.com/email",
+                headers=headers,
+                json={
+                    "From": FROM_ADDRESS,
+                    "To": recipient,
+                    "Subject": subject,
+                    "HtmlBody": html_body,
+                    "TextBody": text_body,
+                    "MessageStream": "outbound",
+                },
+                timeout=10,
+            )
+            if resp.status_code != 200:
+                print(f"Postmark error sending to {recipient}: {resp.status_code}: {resp.text}")
+            else:
+                sent += 1
+        print(f"Email sent to {sent}/{len(recipients)} recipient(s) via Postmark")
     except Exception as exc:
         print(f"Postmark error (non-fatal): {exc}")
