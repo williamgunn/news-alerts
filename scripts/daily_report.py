@@ -18,6 +18,7 @@ import csv
 import datetime
 import html
 import os
+import re
 import sys
 import tomllib
 from collections import Counter
@@ -49,7 +50,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROFILES_DIR = _PROJECT_ROOT / "profiles"
 
 
-def load_profile(name: str) -> tuple[list[str], dict, list[str], str | None, list[str]]:
+def load_profile(name: str) -> tuple[list[str], dict, list[str], str | None, list[str], list[str]]:
     """Load a report profile by name.
 
     Returns:
@@ -58,6 +59,7 @@ def load_profile(name: str) -> tuple[list[str], dict, list[str], str | None, lis
         email_recipients: list of email addresses
         slack_report_webhook_secret: secret name for Slack webhook
         supplemental_feeds: list of RSS/Atom feed URLs
+        blocked_title_keywords: list of title keywords to exclude
     """
     path = PROFILES_DIR / f"{name}.toml"
     if not path.exists():
@@ -83,8 +85,9 @@ def load_profile(name: str) -> tuple[list[str], dict, list[str], str | None, lis
     email_recipients: list[str] = config.get("email_recipients", [])
     slack_report_webhook_secret: str | None = config.get("slack_report_webhook_secret", "slack_webhook_url")
     supplemental_feeds: list[str] = config.get("supplemental_feeds", [])
+    blocked_title_keywords: list[str] = config.get("blocked_title_keywords", [])
 
-    return keywords, entity_config, email_recipients, slack_report_webhook_secret, supplemental_feeds
+    return keywords, entity_config, email_recipients, slack_report_webhook_secret, supplemental_feeds, blocked_title_keywords
 
 
 # ---------------------------------------------------------------------------
@@ -102,6 +105,7 @@ WHERE profile = @profile_name
   AND discovered_at < @day_end
   AND source != 'rss_feed'
   {entity_filter_clause}
+  {title_filter_clause}
 ORDER BY discovered_at DESC
 """
 
@@ -116,9 +120,18 @@ WHERE profile = @profile_name
   AND discovered_at < @day_end
   AND source != 'rss_feed'
   {entity_filter_clause}
+  {title_filter_clause}
 GROUP BY day
 ORDER BY day
 """
+
+
+def _build_title_filter_sql(keywords: list[str]) -> str:
+    """Return a SQL AND clause filtering article_log rows by title keywords."""
+    if not keywords:
+        return ""
+    pattern = "|".join(re.escape(k) for k in keywords)
+    return f"AND NOT REGEXP_CONTAINS(LOWER(title), r'{pattern}')"
 
 # ---------------------------------------------------------------------------
 # Gemini prompt
@@ -213,12 +226,14 @@ def load_articles_from_log(
     profile_name: str,
     report_date: datetime.date,
     entity_filter: bool = False,
+    blocked_title_keywords: list[str] = (),
 ) -> list[dict]:
     """Load articles for a given date from article_log.
 
     profile_name: filters by the profile column.
     entity_filter: if True, adds AND primarily_about IS NOT NULL to exclude
                    articles not classified as primarily about a tracked entity.
+    blocked_title_keywords: exclude articles whose title matches any keyword.
     """
     day_start = datetime.datetime.combine(
         report_date, datetime.time.min, tzinfo=datetime.timezone.utc
@@ -229,6 +244,7 @@ def load_articles_from_log(
     sql = ARTICLE_LOG_QUERY.format(
         project=PROJECT_ID, dataset=DATASET_ID,
         entity_filter_clause=entity_filter_clause,
+        title_filter_clause=_build_title_filter_sql(blocked_title_keywords),
     )
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
@@ -631,6 +647,7 @@ def compute_sparklines(
     profile_name: str,
     report_date: datetime.date,
     entity_filter: bool = False,
+    blocked_title_keywords: list[str] = (),
 ) -> tuple[str, str, float | None, float | None]:
     """Compute 7-day daily volume and sentiment sparklines plus day-over-day
     percent changes.
@@ -646,6 +663,7 @@ def compute_sparklines(
     sql = DAILY_STATS_QUERY.format(
         project=PROJECT_ID, dataset=DATASET_ID,
         entity_filter_clause=entity_filter_clause,
+        title_filter_clause=_build_title_filter_sql(blocked_title_keywords),
     )
     job_config = bigquery.QueryJobConfig(
         query_parameters=[
@@ -798,12 +816,16 @@ def run_report_for_profile(
 
     Returns the formatted report string (for CLI output / file writing).
     """
-    keywords, entity_config, email_recipients, slack_report_webhook_secret, supplemental_feeds = load_profile(profile_name)
+    keywords, entity_config, email_recipients, slack_report_webhook_secret, supplemental_feeds, blocked_title_keywords = load_profile(profile_name)
     print(f"[{profile_name}] keywords: {keywords}")
     has_entities = bool(entity_config)
 
     # Fetch articles for this profile (entity_filter=True for entity profiles)
-    all_articles = load_articles_from_log(bq_client, profile_name, report_date, entity_filter=has_entities)
+    all_articles = load_articles_from_log(
+        bq_client, profile_name, report_date,
+        entity_filter=has_entities,
+        blocked_title_keywords=blocked_title_keywords,
+    )
 
     # Ingest supplemental RSS feeds for today
     if supplemental_feeds and gemini_client:
@@ -828,7 +850,9 @@ def run_report_for_profile(
     ranked_articles = _rank_articles(all_articles)
     aggregates = aggregate_data(all_articles)
     volume_spark, tone_spark, volume_pct_change, tone_pct_change = compute_sparklines(
-        bq_client, profile_name, report_date, entity_filter=has_entities
+        bq_client, profile_name, report_date,
+        entity_filter=has_entities,
+        blocked_title_keywords=blocked_title_keywords,
     )
 
     if gemini_client is None:
