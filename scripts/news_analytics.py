@@ -79,7 +79,7 @@ def get_entity_metrics(bq_client, entity_config, days=1):
     # Join conditions into a single array-like selection to unnest later
     cases_sql = ", ".join(entity_conditions)
     domain_filter = build_blocked_url_filter_sql()
-    title_filter = build_blocked_title_filter_sql()
+    title_filter = build_blocked_title_filter_sql([])
     curated_filter, curated_rank = _build_curated_domain_sql()
 
     query = f"""

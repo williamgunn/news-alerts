@@ -23,26 +23,17 @@ BLOCKED_URLS = [
 ]
 
 
-# Title keywords that indicate non-news content to exclude.
-# Matched case-insensitively against the GDELT Extras field (contains PAGE_TITLE).
-BLOCKED_TITLE_KEYWORDS = [
-    "horoscope",
-    "horóscopo",
-    "zodiac sign",
-    "astrology",
-]
-
-
-def build_blocked_title_filter_sql():
+def build_blocked_title_filter_sql(keywords: list[str] = ()) -> str:
     """Return a SQL AND clause that excludes articles whose title contains
-    any blocked keyword. Case-insensitive match against the Extras field.
+    any of the given keywords. Case-insensitive match against the Extras field
+    (which contains the GDELT PAGE_TITLE).
 
-    Suitable for inserting into a BigQuery WHERE clause alongside
-    build_blocked_url_filter_sql().
+    Keywords come from each profile's blocked_title_keywords config field.
+    Returns an empty string if no keywords are provided.
     """
-    if not BLOCKED_TITLE_KEYWORDS:
+    if not keywords:
         return ""
-    pattern = "|".join(BLOCKED_TITLE_KEYWORDS)
+    pattern = "|".join(keywords)
     return f"AND NOT REGEXP_CONTAINS(LOWER(Extras), r'{pattern}')"
 
 

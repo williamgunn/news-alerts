@@ -155,7 +155,7 @@ def backfill_keyword_day(
         keyword_regex = rf"\b({escaped})\b"
 
     domain_filter = build_blocked_url_filter_sql()
-    title_filter = build_blocked_title_filter_sql()
+    title_filter = build_blocked_title_filter_sql([])
     curated_domains = set(CURATED_DOMAIN_RANKS.keys())
 
     sql = GDELT_DAY_QUERY.format(

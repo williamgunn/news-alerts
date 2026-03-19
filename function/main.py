@@ -79,6 +79,7 @@ class ProfileConfig:
     topic: str | None
     entities: dict[str, list[str]]
     email_recipients: list[str]
+    blocked_title_keywords: list[str] = dataclasses.field(default_factory=list)
     slack_spike_webhook_secret: str | None = "slack_webhook_url"
     slack_report_webhook_secret: str | None = "slack_webhook_url"
 
@@ -111,6 +112,7 @@ def _load_profiles() -> list[ProfileConfig]:
             topic=config.get("topic"),
             entities=config.get("entities", {}),
             email_recipients=config.get("email_recipients", []),
+            blocked_title_keywords=config.get("blocked_title_keywords", []),
             slack_spike_webhook_secret=config.get("slack_spike_webhook_secret", "slack_webhook_url"),
             slack_report_webhook_secret=config.get("slack_report_webhook_secret", "slack_webhook_url"),
         ))
@@ -331,7 +333,7 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
     window_end_int = int(now_utc.strftime("%Y%m%d%H%M%S"))
 
     domain_filter = build_blocked_url_filter_sql()
-    title_filter = build_blocked_title_filter_sql()
+    title_filter = build_blocked_title_filter_sql(profile.blocked_title_keywords)
 
     # For the broad "artificial intelligence" keyword, use the full AI regex + theme
     # check. For specific org/topic keywords, search for the keyword literally so

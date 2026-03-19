@@ -4,3 +4,4 @@ keywords_file = "keywords/ai_news.txt"
 email_recipients = ["william.gunn@gmail.com", "david@evitable.com"]
 slack_spike_webhook_secret = "slack_webhook_url"
 slack_report_webhook_secret = "slack_webhook_url"
+blocked_title_keywords = ["horoscope", "horóscopo", "zodiac sign", "astrology"]
