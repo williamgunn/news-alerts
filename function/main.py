@@ -30,7 +30,7 @@ from google.genai import types
 _here = Path(__file__).resolve().parent
 sys.path.insert(0, str(_here))
 sys.path.insert(0, str(_here.parent))
-from blocked_domains import build_blocked_url_filter_sql
+from blocked_domains import build_blocked_url_filter_sql, build_blocked_title_filter_sql
 from scripts.news_analytics import (
     batch_translate_titles,
     CURATED_DOMAIN_RANKS,
@@ -178,6 +178,7 @@ WITH gdelt_raw AS (
       {theme_clause}
     )
     {domain_filter}
+    {title_filter}
 ),
 with_rank AS (
   SELECT g.*,
@@ -330,6 +331,7 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
     window_end_int = int(now_utc.strftime("%Y%m%d%H%M%S"))
 
     domain_filter = build_blocked_url_filter_sql()
+    title_filter = build_blocked_title_filter_sql()
 
     # For the broad "artificial intelligence" keyword, use the full AI regex + theme
     # check. For specific org/topic keywords, search for the keyword literally so
@@ -348,6 +350,7 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
         keyword_regex=gdelt_keyword_regex,
         theme_clause=theme_clause,
         domain_filter=domain_filter,
+        title_filter=title_filter,
         project=PROJECT_ID,
         dataset=DATASET_ID,
         tranco_table=TRANCO_TABLE,

@@ -17,7 +17,7 @@ GEMINI_LOCATION = "global"
 
 # Allow importing shared config from project root
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from blocked_domains import build_blocked_url_filter_sql
+from blocked_domains import build_blocked_url_filter_sql, build_blocked_title_filter_sql
 
 # Curated domain rankings for top-story URL selection.
 _DOMAIN_RANKS_FILE = Path(__file__).resolve().parent.parent / "deduplicated_domains.csv"
@@ -79,6 +79,7 @@ def get_entity_metrics(bq_client, entity_config, days=1):
     # Join conditions into a single array-like selection to unnest later
     cases_sql = ", ".join(entity_conditions)
     domain_filter = build_blocked_url_filter_sql()
+    title_filter = build_blocked_title_filter_sql()
     curated_filter, curated_rank = _build_curated_domain_sql()
 
     query = f"""
@@ -94,6 +95,7 @@ def get_entity_metrics(bq_client, entity_config, days=1):
         FROM `gdelt-bq.gdeltv2.gkg_partitioned`
         WHERE _PARTITIONTIME >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL {days} DAY)
           {domain_filter}
+          {title_filter}
     ),
     exploded AS (
         SELECT
