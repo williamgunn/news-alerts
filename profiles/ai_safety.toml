@@ -8,6 +8,30 @@ blocked_title_keywords = ["horoscope", "horóscopo", "zodiac sign", "astrology"]
 email_recipients = ["william.gunn@gmail.com"]
 slack_spike_webhook_secret = "slack_webhook_url"
 slack_report_webhook_secret = "slack_webhook_url"
+supplemental_feeds = [
+  "https://www.alignmentforum.org/feed.xml",
+  "https://aisafety.substack.com/feed",
+  "https://aipolicyus.substack.com/feed",
+  "https://aipolicybulletin.substack.com/feed",
+  "https://aipolicyperspectives.substack.com/feed",
+  "https://ctrlai.substack.com/feed",
+  "https://fathomai.substack.com/feed",
+  "https://cset.georgetown.edu/feed/",
+  "https://futureoflife.org/feed/",
+  "https://blog.aiimpacts.org/feed",
+  "https://criticalmaas.substack.com/feed",
+  "https://ailabwatch.substack.com/feed",
+  "https://sentinelteam.substack.com/feed",
+  "https://joecarlsmith.com/rss.xml",
+  "https://www.openphilanthropy.org/content-type/blog-posts/feed/",
+  "https://wp.oecd.ai/feed/",
+  "https://www.governance.ai/post/rss.xml",
+  "https://thefuturesociety.org/feed/",
+  "https://aisafetyeventsandtraining.substack.com/feed",
+  "https://importai.substack.com/feed",
+  "https://robotic.substack.com/feed",
+  "https://thezvi.substack.com/feed",
+]
 
 [entities]
 # --- Advocacy / campaigning ---

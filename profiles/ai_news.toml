@@ -5,3 +5,16 @@ email_recipients = ["william.gunn@gmail.com", "david@evitable.com"]
 slack_spike_webhook_secret = "slack_webhook_url"
 slack_report_webhook_secret = "slack_webhook_url"
 blocked_title_keywords = ["horoscope", "horóscopo", "zodiac sign", "astrology"]
+supplemental_feeds = [
+  "https://importai.substack.com/feed",
+  "https://robotic.substack.com/feed",
+  "https://oneusefulthing.substack.com/feed",
+  "https://thezvi.substack.com/feed",
+  "https://www.alignmentforum.org/feed.xml",
+  "https://openai.com/blog/rss.xml",
+  "https://deepmind.google/blog/rss.xml",
+  "https://huggingface.co/blog/feed.xml",
+  "https://nvidianews.nvidia.com/releases.xml",
+  "https://blogs.microsoft.com/ai/feed/",
+  "https://aielsewhere.substack.com/feed",
+]

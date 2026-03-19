@@ -5,6 +5,17 @@
 keywords_file = "keywords/ai_companies.txt"
 topic = "ai companies"
 blocked_title_keywords = ["horoscope", "horóscopo", "zodiac sign", "astrology"]
+supplemental_feeds = [
+  "https://openai.com/blog/rss.xml",
+  "https://deepmind.google/blog/rss.xml",
+  "https://huggingface.co/blog/feed.xml",
+  "https://nvidianews.nvidia.com/releases.xml",
+  "https://blogs.microsoft.com/ai/feed/",
+  "https://cohere.com/blog/rss/",
+  "https://blog.character.ai/rss/",
+  "https://mistral.ai/news/index.xml",
+  "https://www.adept.ai/blog/rss.xml",
+]
 email_recipients = ["william.gunn@gmail.com"]
 slack_spike_webhook_secret = "slack_webhook_url"
 slack_report_webhook_secret = "slack_webhook_url"

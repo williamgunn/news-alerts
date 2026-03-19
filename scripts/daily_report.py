@@ -49,13 +49,15 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROFILES_DIR = _PROJECT_ROOT / "profiles"
 
 
-def load_profile(name: str) -> tuple[list[str], dict, list[str]]:
+def load_profile(name: str) -> tuple[list[str], dict, list[str], str | None, list[str]]:
     """Load a report profile by name.
 
     Returns:
         keywords: list of keyword strings (from keywords_file)
         entity_config: dict mapping display name -> list of search terms
         email_recipients: list of email addresses
+        slack_report_webhook_secret: secret name for Slack webhook
+        supplemental_feeds: list of RSS/Atom feed URLs
     """
     path = PROFILES_DIR / f"{name}.toml"
     if not path.exists():
@@ -80,8 +82,9 @@ def load_profile(name: str) -> tuple[list[str], dict, list[str]]:
     entity_config: dict[str, list[str]] = config.get("entities", {})
     email_recipients: list[str] = config.get("email_recipients", [])
     slack_report_webhook_secret: str | None = config.get("slack_report_webhook_secret", "slack_webhook_url")
+    supplemental_feeds: list[str] = config.get("supplemental_feeds", [])
 
-    return keywords, entity_config, email_recipients, slack_report_webhook_secret
+    return keywords, entity_config, email_recipients, slack_report_webhook_secret, supplemental_feeds
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +100,7 @@ FROM `{project}.{dataset}.article_log`
 WHERE profile = @profile_name
   AND discovered_at >= @day_start
   AND discovered_at < @day_end
+  AND source != 'rss_feed'
   {entity_filter_clause}
 ORDER BY discovered_at DESC
 """
@@ -110,6 +114,7 @@ FROM `{project}.{dataset}.article_log`
 WHERE profile = @profile_name
   AND discovered_at >= @week_start
   AND discovered_at < @day_end
+  AND source != 'rss_feed'
   {entity_filter_clause}
 GROUP BY day
 ORDER BY day
@@ -254,6 +259,35 @@ def load_articles_from_log(
     return articles
 
 
+def load_feed_articles_from_log(
+    bq_client: bigquery.Client,
+    profile_name: str,
+    report_date: datetime.date,
+) -> list[dict]:
+    """Load RSS feed articles ingested today for this profile."""
+    day_start = datetime.datetime.combine(report_date, datetime.time.min, tzinfo=datetime.timezone.utc)
+    day_end = day_start + datetime.timedelta(days=1)
+    sql = """
+    SELECT title, url, domain, exa_text, published_at
+    FROM `{project}.{dataset}.article_log`
+    WHERE profile = @profile_name
+      AND source = 'rss_feed'
+      AND discovered_at >= @day_start
+      AND discovered_at < @day_end
+    ORDER BY published_at DESC
+    """.format(project=PROJECT_ID, dataset=DATASET_ID)
+    job_config = bigquery.QueryJobConfig(query_parameters=[
+        bigquery.ScalarQueryParameter("profile_name", "STRING", profile_name),
+        bigquery.ScalarQueryParameter("day_start", "TIMESTAMP", day_start),
+        bigquery.ScalarQueryParameter("day_end", "TIMESTAMP", day_end),
+    ])
+    return [
+        {"title": r.title, "url": r.url, "domain": r.domain,
+         "exa_text": r.exa_text, "published_at": r.published_at}
+        for r in bq_client.query(sql, job_config=job_config).result()
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Aggregation
 # ---------------------------------------------------------------------------
@@ -391,6 +425,7 @@ def format_report(
     aggregates: dict,
     narrative: str,
     articles: list[dict],
+    newsletter_articles: list[dict] = (),
 ) -> str:
     """Format the daily report as a Signal-pasteable message.
     Articles should be pre-sorted by curated domain rank."""
@@ -432,6 +467,13 @@ def format_report(
         tone_label = "slightly positive"
     lines.append(f"*Tone:* {avg:+.1f} ({tone_label})")
 
+    if newsletter_articles:
+        lines.append("")
+        lines.append("*From the newsletters*")
+        for a in newsletter_articles[:10]:
+            lines.append(f"• {a['title']} — {a.get('domain', '')}")
+            lines.append(f"  {a['url']}")
+
     return "\n".join(lines)
 
 
@@ -451,6 +493,7 @@ def send_daily_report_slack(
     tone_spark: str = "",
     volume_pct_change: float | None = None,
     tone_pct_change: float | None = None,
+    newsletter_articles: list[dict] = (),
 ) -> None:
     """Post a rich daily report to Slack.
     Articles should be pre-sorted by curated domain rank."""
@@ -536,6 +579,17 @@ def send_daily_report_slack(
         blocks.append({
             "type": "section",
             "text": {"type": "mrkdwn", "text": f"*Top Stories*\n{links}"},
+        })
+
+    if newsletter_articles:
+        links = "\n".join(
+            f"• <{a['url']}|{a['title']}> — {a.get('domain', '')}"
+            for a in newsletter_articles[:10] if a.get("title")
+        )
+        blocks.append({"type": "divider"})
+        blocks.append({
+            "type": "section",
+            "text": {"type": "mrkdwn", "text": f"*From the newsletters*\n{links}"},
         })
 
     blocks.append({
@@ -660,6 +714,7 @@ def _format_daily_report_html(
     tone_spark: str = "",
     volume_pct_change: float | None = None,
     tone_pct_change: float | None = None,
+    newsletter_articles: list[dict] = (),
 ) -> str:
     """Build an HTML email body for the daily report."""
     avg = aggregates["avg_tone"]
@@ -709,6 +764,14 @@ def _format_daily_report_html(
             spark_rows.append(f"<strong>Sentiment:</strong> <code>{tone_spark}</code>{pct}")
         spark_html = "<p>" + " &nbsp;&nbsp; ".join(spark_rows) + "</p>"
 
+    newsletter_html = ""
+    if newsletter_articles:
+        items = "\n".join(
+            f'<li><a href="{a["url"]}">{a["title"]}</a> &mdash; {a.get("domain","")}</li>'
+            for a in newsletter_articles[:10] if a.get("title")
+        )
+        newsletter_html = f"<h3>From the newsletters</h3><ul>{items}</ul>"
+
     return f"""\
 <h2>&#x1F4F0; Daily AI News &mdash; {report_date.isoformat()} [{profile_name}]</h2>
 <p><strong>Articles:</strong> {aggregates['total_articles']} &nbsp;&nbsp; <strong>Avg Tone:</strong> {tone_label}</p>
@@ -718,6 +781,7 @@ def _format_daily_report_html(
 {entity_rows}
 {"<p><strong>People:</strong> " + persons + "</p>" if persons else ""}
 {"<p><strong>Organizations:</strong> " + orgs + "</p>" if orgs else ""}
+{newsletter_html}
 """
 
 
@@ -734,12 +798,25 @@ def run_report_for_profile(
 
     Returns the formatted report string (for CLI output / file writing).
     """
-    keywords, entity_config, email_recipients, slack_report_webhook_secret = load_profile(profile_name)
+    keywords, entity_config, email_recipients, slack_report_webhook_secret, supplemental_feeds = load_profile(profile_name)
     print(f"[{profile_name}] keywords: {keywords}")
     has_entities = bool(entity_config)
 
     # Fetch articles for this profile (entity_filter=True for entity profiles)
     all_articles = load_articles_from_log(bq_client, profile_name, report_date, entity_filter=has_entities)
+
+    # Ingest supplemental RSS feeds for today
+    if supplemental_feeds and gemini_client:
+        from scripts.feed_ingest import ingest_profile_feeds
+        feed_topic = entity_config and "AI companies" or profile_name
+        since = datetime.datetime.combine(report_date, datetime.time.min, tzinfo=datetime.timezone.utc)
+        feed_articles = ingest_profile_feeds(
+            supplemental_feeds, profile_name, profile_name,
+            bq_client, gemini_client, since,
+        )
+        print(f"[{profile_name}] {len(feed_articles)} feed articles ingested")
+
+    newsletter_articles = load_feed_articles_from_log(bq_client, profile_name, report_date)
 
     if not all_articles:
         print(f"[{profile_name}] No articles found for {report_date}")
@@ -776,17 +853,20 @@ def run_report_for_profile(
             entity_df=entity_df,
             volume_spark=volume_spark, tone_spark=tone_spark,
             volume_pct_change=volume_pct_change, tone_pct_change=tone_pct_change,
+            newsletter_articles=newsletter_articles,
         )
     else:
         print(f"[{profile_name}] No report webhook configured — skipping Slack notification")
 
     if email_recipients:
         print(f"[{profile_name}] Sending email to {len(email_recipients)} recipient(s)...")
-        text_report = format_report(report_date, profile_name, aggregates, narrative, ranked_articles)
+        text_report = format_report(report_date, profile_name, aggregates, narrative, ranked_articles,
+                                    newsletter_articles=newsletter_articles)
         html_body = _format_daily_report_html(
             report_date, profile_name, aggregates, narrative, ranked_articles, entity_df,
             volume_spark=volume_spark, tone_spark=tone_spark,
             volume_pct_change=volume_pct_change, tone_pct_change=tone_pct_change,
+            newsletter_articles=newsletter_articles,
         )
         postmark_send_email(
             recipients=email_recipients,
@@ -795,7 +875,8 @@ def run_report_for_profile(
             text_body=text_report,
         )
 
-    return format_report(report_date, profile_name, aggregates, narrative, ranked_articles)
+    return format_report(report_date, profile_name, aggregates, narrative, ranked_articles,
+                         newsletter_articles=newsletter_articles)
 
 
 # ---------------------------------------------------------------------------
