@@ -412,23 +412,27 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
     # Fetch full text from Exa
     exa_texts = _fetch_exa_texts(new_articles)
 
-    # Classify articles against profile entities (if profile has entities)
+    # Classify articles: always checks is_about_ai; entity profiles also get
+    # primarily_about and entities_mentioned.
     entity_classifications: dict[str, dict] = {}
-    if profile.entities:
-        _classify_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        try:
-            _classify_future = _classify_exec.submit(
-                _classify_entity, new_articles, exa_texts, profile.entities, _get_gemini_client()
-            )
-            entity_classifications = _classify_future.result(timeout=120)
-            classified = sum(1 for v in entity_classifications.values() if v.get("primarily_about"))
-            print(f"[{profile.name}/{keyword}] Entity classification: {classified}/{len(new_articles)} primarily-about matches")
-        except concurrent.futures.TimeoutError:
-            print(f"[{profile.name}/{keyword}] Entity classification timed out (non-fatal)")
-        except Exception as exc:
-            print(f"[{profile.name}/{keyword}] Entity classification error (non-fatal): {exc}")
-        finally:
-            _classify_exec.shutdown(wait=False)
+    _classify_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        _classify_future = _classify_exec.submit(
+            _classify_entity, new_articles, exa_texts, profile.entities, _get_gemini_client()
+        )
+        entity_classifications = _classify_future.result(timeout=120)
+        ai_count = sum(1 for v in entity_classifications.values() if v.get("is_about_ai", True))
+        entity_count = sum(1 for v in entity_classifications.values() if v.get("primarily_about"))
+        if profile.entities:
+            print(f"[{profile.name}/{keyword}] Classification: {ai_count}/{len(new_articles)} about AI, {entity_count} entity matches")
+        else:
+            print(f"[{profile.name}/{keyword}] Classification: {ai_count}/{len(new_articles)} about AI")
+    except concurrent.futures.TimeoutError:
+        print(f"[{profile.name}/{keyword}] Classification timed out (non-fatal)")
+    except Exception as exc:
+        print(f"[{profile.name}/{keyword}] Classification error (non-fatal): {exc}")
+    finally:
+        _classify_exec.shutdown(wait=False)
 
     # Store to article_log
     _save_articles(keyword, profile, new_articles, exa_texts, entity_classifications)
@@ -509,23 +513,26 @@ def _classify_entity(
     entities: dict[str, list[str]],
     gemini_client,
 ) -> dict[str, dict]:
-    """Classify each article against profile entities using Gemini.
+    """Classify each article using Gemini.
 
-    For each article asks Gemini which entity it is primarily about
-    and which entities are mentioned. Returns:
-        {url: {"primarily_about": str|None, "entities_mentioned": [str]}}
+    Always asks is_about_ai (genuine AI topic, not a false keyword match).
+    When entities are provided, also asks primarily_about and entities_mentioned.
 
-    Articles not primarily about any listed entity get primarily_about=None.
+    Returns:
+        {url: {"is_about_ai": bool, "primarily_about": str|None, "entities_mentioned": [str]}}
+
     Runs in a background thread so the caller can apply a timeout.
     """
-    if not articles or not entities:
+    if not articles:
         return {}
+
+    entity_names = list(entities.keys())
+    has_entities = bool(entities)
 
     entity_descriptions = "\n".join(
         f"- {name} (also referred to as: {', '.join(terms)})"
         for name, terms in entities.items()
-    )
-    entity_names = list(entities.keys())
+    ) if has_entities else ""
 
     result: dict[str, dict] = {}
     CHUNK_SIZE = 30
@@ -538,20 +545,38 @@ def _classify_entity(
             snippet = ((a.get("title") or "") + " " + text)[:800].strip()
             items.append(f"{i + 1}. {snippet}")
 
-        prompt = (
-            "You are classifying news articles for an AI monitoring system.\n\n"
-            f"Entities to track:\n{entity_descriptions}\n\n"
-            "For each article determine:\n"
-            "1. primarily_about: the ONE entity this article is primarily about, "
-            f"or null if the article is not primarily about any of these entities. "
-            f"Must be one of: {entity_names}\n"
-            "2. entities_mentioned: list of entities mentioned (even briefly). "
-            f"Each must be one of: {entity_names}\n\n"
-            "Return a JSON array, one entry per article:\n"
-            '[{"index": 1, "primarily_about": "OpenAI", "entities_mentioned": ["OpenAI", "Anthropic"]}, '
-            '{"index": 2, "primarily_about": null, "entities_mentioned": []}, ...]\n\n'
-            "Articles:\n" + "\n".join(items)
-        )
+        if has_entities:
+            prompt = (
+                "You are classifying news articles for an AI monitoring system.\n\n"
+                f"Entities to track:\n{entity_descriptions}\n\n"
+                "For each article determine:\n"
+                "1. is_about_ai: true if this article is genuinely about artificial "
+                "intelligence, ML, or AI products/policy. False if it merely contains "
+                "an AI-related word in a different context (e.g. 'copilot' meaning "
+                "aviation co-pilot, 'Gemini' meaning the horoscope or NASA mission, "
+                "'Claude' meaning a person's name unrelated to AI).\n"
+                "2. primarily_about: the ONE entity this article is primarily about, "
+                f"or null if not primarily about any listed entity. Must be one of: {entity_names}\n"
+                "3. entities_mentioned: list of entities mentioned (even briefly). "
+                f"Each must be one of: {entity_names}\n\n"
+                "Return a JSON array, one entry per article:\n"
+                '[{"index": 1, "is_about_ai": true, "primarily_about": "OpenAI", "entities_mentioned": ["OpenAI", "Anthropic"]}, '
+                '{"index": 2, "is_about_ai": false, "primarily_about": null, "entities_mentioned": []}, ...]\n\n'
+                "Articles:\n" + "\n".join(items)
+            )
+        else:
+            prompt = (
+                "You are classifying news articles for an AI monitoring system.\n\n"
+                "For each article determine:\n"
+                "is_about_ai: true if this article is genuinely about artificial "
+                "intelligence, ML, or AI products/policy. False if it merely contains "
+                "an AI-related word in a different context (e.g. 'copilot' meaning "
+                "aviation co-pilot, 'Gemini' meaning the horoscope or NASA mission, "
+                "'Claude' meaning a person's name unrelated to AI).\n\n"
+                "Return a JSON array, one entry per article:\n"
+                '[{"index": 1, "is_about_ai": true}, {"index": 2, "is_about_ai": false}, ...]\n\n'
+                "Articles:\n" + "\n".join(items)
+            )
 
         try:
             response = gemini_client.models.generate_content(
@@ -569,8 +594,8 @@ def _classify_entity(
                 idx = item.get("index", 0) - 1
                 if 0 <= idx < len(chunk):
                     url = chunk[idx]["url"]
+                    is_about_ai = bool(item.get("is_about_ai", True))
                     primarily_about = item.get("primarily_about")
-                    # Validate — must be a known entity name
                     if primarily_about not in entity_names:
                         primarily_about = None
                     entities_mentioned = [
@@ -578,6 +603,7 @@ def _classify_entity(
                         if e in entity_names
                     ]
                     result[url] = {
+                        "is_about_ai": is_about_ai,
                         "primarily_about": primarily_about,
                         "entities_mentioned": entities_mentioned,
                     }
@@ -596,9 +622,10 @@ def _save_articles(
 ):
     """Insert articles into article_log.
 
-    For profiles with entities: only saves articles where Gemini identified
-    a primary entity (primarily_about is not None).
-    For profiles without entities: saves all articles.
+    Always drops articles where Gemini flagged is_about_ai=False (keyword
+    false positives like aviation copilot, Gemini horoscope, Jean-Claude Van Damme).
+    For profiles with entities: also drops articles where primarily_about is None.
+    Falls back to saving if classification is missing (non-fatal timeout/error).
     """
     now_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
     table_ref = f"{PROJECT_ID}.{DATASET_ID}.{ARTICLE_LOG_TABLE}"
@@ -614,10 +641,16 @@ def _save_articles(
     for a in unique:
         url = a["url"]
         classification = (entity_classifications or {}).get(url, {})
+        # Default is_about_ai to True when classification is missing (timeout/error fallback)
+        is_about_ai = classification.get("is_about_ai", True)
         primarily_about = classification.get("primarily_about")
         entities_mentioned = classification.get("entities_mentioned", [])
 
-        # Skip articles not primarily about a tracked entity (for entity profiles)
+        # Drop keyword false positives (copilot=aviation, Gemini=horoscope, etc.)
+        if not is_about_ai:
+            continue
+
+        # Drop articles not primarily about a tracked entity (for entity profiles)
         if profile.entities and primarily_about is None:
             continue
 
