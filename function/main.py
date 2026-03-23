@@ -62,7 +62,6 @@ AI_KEYWORD_REGEX = (
     r"chatgpt|gpt-4|gpt-5|gemini|claude|llama|copilot|llm|large language model|"
     r"generative ai|frontier model|ai safety|ai risk|ai policy)\b"
 )
-AI_THEME_REGEX = r"(COMPUTER_ARTIFICIAL_INTELLIGENCE|TECH_ARTIFICIAL_INTELLIGENCE)"
 
 # Eastern timezone for baseline calculations
 ET = datetime.timezone(datetime.timedelta(hours=-5))
@@ -340,10 +339,9 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
     # GDELT returns articles that mention the org by name in the title or URL.
     if keyword == "artificial intelligence":
         gdelt_keyword_regex = AI_KEYWORD_REGEX
-        theme_clause = f"OR REGEXP_CONTAINS(V2Themes, r'{AI_THEME_REGEX}')"
     else:
         gdelt_keyword_regex = re.escape(keyword)
-        theme_clause = ""
+    theme_clause = ""
 
     gdelt_sql = GDELT_INGEST_QUERY.format(
         partition_date=partition_date,
