@@ -37,7 +37,7 @@ from google.genai import types
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 REGION = os.environ.get("GCP_REGION", "us-central1")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 

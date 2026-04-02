@@ -4,7 +4,7 @@ import os
 import requests
 
 _token_cache: str | None = None
-FROM_ADDRESS = os.environ.get("POSTMARK_FROM", "newsalertbot@alerts.metasynthesis.net")
+FROM_ADDRESS = os.environ.get("POSTMARK_FROM", "")
 
 
 def _get_token() -> str:
@@ -13,7 +13,7 @@ def _get_token() -> str:
         _token_cache = os.environ.get("POSTMARK_SERVER_TOKEN")
         if not _token_cache:
             from google.cloud import secretmanager
-            project = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+            project = os.environ.get("GCP_PROJECT_ID")
             client = secretmanager.SecretManagerServiceClient()
             name = f"projects/{project}/secrets/postmark_server_token/versions/latest"
             resp = client.access_secret_version(request={"name": name})

@@ -5,7 +5,7 @@
 keywords_file = "keywords/ai_safety.txt"
 topic = "ai safety"
 blocked_title_keywords = ["horoscope", "horóscopo", "zodiac sign", "astrology"]
-email_recipients = ["william.gunn@gmail.com"]
+email_recipients = []  # add recipient addresses here
 slack_spike_webhook_secret = "slack_webhook_url"
 slack_report_webhook_secret = "slack_webhook_url"
 supplemental_feeds = [

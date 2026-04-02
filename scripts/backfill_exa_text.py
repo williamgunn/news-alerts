@@ -4,7 +4,7 @@ from google.cloud import bigquery, secretmanager
 from exa_py import Exa
 from urllib.parse import urlparse
 
-PROJECT_ID = "news-alerts-486922"
+import os; PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 DATASET_ID = "news_alerts"
 TABLE_ID = "article_log"
 TRANCO_TABLE = "tranco_top1m"

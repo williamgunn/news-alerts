@@ -2,7 +2,7 @@
 Prints results instead of sending to Slack.
 
 Usage:
-    EXA_API_KEY=your_key GCP_PROJECT_ID=news-alerts-486922 python tests/test_pipeline.py
+    EXA_API_KEY=your_key GCP_PROJECT_ID=your-gcp-project-id python tests/test_pipeline.py
 """
 
 import os

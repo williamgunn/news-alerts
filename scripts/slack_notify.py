@@ -3,7 +3,8 @@
 import requests
 from google.cloud import secretmanager
 
-PROJECT_ID = "news-alerts-486922"
+import os
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 
 
 def get_webhook_url(secret_name: str) -> str:

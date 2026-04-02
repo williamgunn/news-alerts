@@ -21,11 +21,11 @@ from pathlib import Path
 import requests
 
 # ---------------------------------------------------------------------------
-# Sheet IDs
+# Sheet IDs  (override via --source-sheet-id / --dest-sheet-id CLI args)
 # ---------------------------------------------------------------------------
-SOURCE_SHEET_ID = "1G3pkOxgnE-SBkIknam_kkBtrBJIAeYEby3OrqNf6K2I"
-SOURCE_GID = "541236275"
-DEST_SHEET_ID = "150RBnfsejVLKbdQPiCgg_Ejmnk2lH2TjrMGjo-Dog1E"
+SOURCE_SHEET_ID = ""  # tiered media list sheet ID
+SOURCE_GID = ""       # tab GID within source sheet
+DEST_SHEET_ID = ""    # PR tracker destination sheet ID
 
 OUTPUT_CSV = Path(__file__).resolve().parent.parent / "new_media_contacts.csv"
 
@@ -174,15 +174,21 @@ def build_new_rows(
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--push", action="store_true", help="Append new rows to destination sheet via Sheets API")
+    parser.add_argument("--source-sheet-id", default=SOURCE_SHEET_ID, help="Google Sheet ID of the source (tiered media list)")
+    parser.add_argument("--source-gid", default=SOURCE_GID, help="Tab GID within the source sheet")
+    parser.add_argument("--dest-sheet-id", default=DEST_SHEET_ID, help="Google Sheet ID of the destination (PR tracker)")
     args = parser.parse_args()
 
+    if not args.source_sheet_id or not args.dest_sheet_id:
+        parser.error("--source-sheet-id and --dest-sheet-id are required (or set SOURCE_SHEET_ID/DEST_SHEET_ID in the script)")
+
     print("Fetching destination sheet...")
-    dest_rows = fetch_csv(DEST_SHEET_ID)
+    dest_rows = fetch_csv(args.dest_sheet_id)
     existing_emails, existing_names = load_destination(dest_rows)
     print(f"  {len(dest_rows)} existing contacts ({len(existing_emails)} with email)")
 
     print("Fetching source sheet...")
-    source_rows = fetch_csv(SOURCE_SHEET_ID, SOURCE_GID)
+    source_rows = fetch_csv(args.source_sheet_id, args.source_gid)
     print(f"  {len(source_rows)} rows (including section headers)")
 
     new_rows = build_new_rows(source_rows, existing_emails, existing_names)
@@ -204,10 +210,10 @@ def main() -> None:
         print(f"  [{r['_tier']}] {r['author_name']} — {r['publication']} <{r['email'] or 'no email'}>{signal_note}")
 
     if args.push:
-        push_to_sheet(new_rows)
+        push_to_sheet(new_rows, args.dest_sheet_id)
 
 
-def push_to_sheet(new_rows: list[dict]) -> None:
+def push_to_sheet(new_rows: list[dict], dest_sheet_id: str) -> None:
     """Append new rows to the destination sheet via the Google Sheets API."""
     try:
         import google.auth
@@ -229,7 +235,7 @@ def push_to_sheet(new_rows: list[dict]) -> None:
         service.spreadsheets()
         .values()
         .append(
-            spreadsheetId=DEST_SHEET_ID,
+            spreadsheetId=dest_sheet_id,
             range="media_contacts_ai_news!A1",
             valueInputOption="USER_ENTERED",
             insertDataOption="INSERT_ROWS",

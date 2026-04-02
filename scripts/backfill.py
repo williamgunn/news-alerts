@@ -31,7 +31,7 @@ from scripts.news_analytics import CURATED_DOMAIN_RANKS
 from google.cloud import bigquery, secretmanager
 from exa_py import Exa
 
-PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 ARTICLE_LOG_TABLE = "article_log"
 TRANCO_TABLE = "tranco_top1m"

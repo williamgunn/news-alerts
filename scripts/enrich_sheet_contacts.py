@@ -84,7 +84,7 @@ def _publication_to_domain(pub: str | None) -> str | None:
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-SHEET_ID = "150RBnfsejVLKbdQPiCgg_Ejmnk2lH2TjrMGjo-Dog1E"
+SHEET_ID = ""  # set via --sheet-id CLI arg or fill in here
 SHEET_TAB = "media_contacts_ai_news"
 HUNTER_API = "https://api.hunter.io/v2/email-finder"
 
@@ -194,7 +194,15 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--limit", type=int, default=0, help="Max Hunter API calls (0 = unlimited)")
+    parser.add_argument("--sheet-id", default=SHEET_ID, help="Google Sheet ID of the PR tracker")
     args = parser.parse_args()
+
+    if not args.sheet_id:
+        parser.error("--sheet-id is required (or set SHEET_ID in the script)")
+
+    # Patch the module-level constant so read_sheet/update_cells use the right ID
+    global SHEET_ID
+    SHEET_ID = args.sheet_id
 
     api_key = _get_secret("hunter_api_key")
     service = _sheets_service()

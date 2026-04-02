@@ -17,7 +17,7 @@ from google.genai import types
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.news_analytics import GEMINI_FLASH_MODEL, GEMINI_LOCATION
 
-PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 
 ATOM_NS = "http://www.w3.org/2005/Atom"

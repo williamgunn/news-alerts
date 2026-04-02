@@ -33,7 +33,7 @@ from google.genai import types
 
 from scripts.news_analytics import GEMINI_FLASH_MODEL, GEMINI_LOCATION
 
-PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 

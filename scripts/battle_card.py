@@ -13,7 +13,7 @@ from scripts import news_analytics
 from scripts.slack_notify import post_slack_blocks
 
 # --- Configuration ---
-PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 REGION = os.environ.get("GCP_REGION", "us-central1")
 
 # Map display name -> list of regex search terms (case-insensitive)

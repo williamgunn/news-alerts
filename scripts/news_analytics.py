@@ -28,7 +28,7 @@ if _DOMAIN_RANKS_FILE.exists():
             CURATED_DOMAIN_RANKS[row["domain"]] = int(row["rank"])
 
 # --- Configuration ---
-PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
+PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 
 def _build_curated_domain_sql():
