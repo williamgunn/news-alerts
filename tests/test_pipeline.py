@@ -8,15 +8,19 @@ Usage:
 import os
 import sys
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 from exa_py import Exa
 from google import genai
 from google.genai import types
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from scripts.news_analytics import GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL, GEMINI_LOCATION
+
 KEYWORD = "artificial intelligence"
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 EXA_API_KEY = os.environ.get("EXA_API_KEY")
-REGION = os.environ.get("GCP_REGION", "us-central1")
+REGION = os.environ.get("GCP_REGION", GEMINI_LOCATION)
 
 if not PROJECT_ID or not EXA_API_KEY:
     print("Set GCP_PROJECT_ID and EXA_API_KEY environment variables.")
@@ -24,7 +28,7 @@ if not PROJECT_ID or not EXA_API_KEY:
 
 exa = Exa(EXA_API_KEY)
 client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
-MODELS = ["gemini-2.5-pro", "gemini-2.5-flash"]
+MODELS = [GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL]
 
 SYSTEM_INSTRUCTION = """You are an expert senior news editor. A specific keyword \
 has just seen a statistical spike in news coverage. Your job is to read the provided \
