@@ -20,8 +20,7 @@ import sys
 
 import functions_framework
 import requests
-from exa_py import Exa
-from google.cloud import bigquery, secretmanager
+from google.cloud import bigquery
 from google import genai
 from google.genai import types
 
@@ -31,6 +30,13 @@ _here = Path(__file__).resolve().parent
 sys.path.insert(0, str(_here))
 sys.path.insert(0, str(_here.parent))
 from blocked_domains import build_blocked_url_filter_sql, build_blocked_title_filter_sql
+from scripts.article_classifier import (
+    classify_articles,
+    fetch_exa_texts,
+    get_exa_client,
+    get_gemini_client,
+    get_secret,
+)
 from scripts.news_analytics import (
     batch_translate_titles,
     CURATED_DOMAIN_RANKS,
@@ -56,7 +62,9 @@ ARTICLE_LOG_TABLE = "article_log"
 SPIKE_LOG_TABLE = "spike_log"
 TRANCO_TABLE = "tranco_top1m"
 
-# Keyword regex for GDELT article matching (shared across all profiles)
+# Keyword regex for GDELT article matching (shared across all profiles).
+# Wrapped in (?i) at the SQL call site so the brand/term alternatives below
+# are case-insensitive (matches "OpenAI", "openai", "OPENAI", etc.).
 AI_KEYWORD_REGEX = (
     r"\b(artificial intelligence|genai|agi|openai|anthropic|deepmind|mistral|"
     r"chatgpt|gpt-4|gpt-5|gemini|claude|llama|copilot|llm|large language model|"
@@ -125,28 +133,8 @@ PROFILES: list[ProfileConfig] = _load_profiles()
 # ---------------------------------------------------------------------------
 # Clients (initialized once per cold start)
 # ---------------------------------------------------------------------------
+# Gemini, Exa, and Secret Manager clients are managed by scripts/article_classifier.
 bq_client = bigquery.Client(project=PROJECT_ID)
-secrets_client = secretmanager.SecretManagerServiceClient()
-
-_gemini_client = None
-def _get_gemini_client():
-    global _gemini_client
-    if _gemini_client is None:
-        _gemini_client = genai.Client(vertexai=True, project=PROJECT_ID, location=GEMINI_LOCATION)
-    return _gemini_client
-
-def _get_secret(secret_id: str) -> str:
-    name = f"projects/{PROJECT_ID}/secrets/{secret_id}/versions/latest"
-    response = secrets_client.access_secret_version(request={"name": name})
-    return response.payload.data.decode("UTF-8")
-
-_exa_client = None
-def _get_exa() -> Exa:
-    global _exa_client
-    if _exa_client is None:
-        api_key = os.environ.get("EXA_API_KEY") or _get_secret("exa_api_key")
-        _exa_client = Exa(api_key)
-    return _exa_client
 
 
 # ---------------------------------------------------------------------------
@@ -394,7 +382,7 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
     # Translate non-English titles
     non_english = [a for a in new_articles if a["srclc"] is not None and a.get("title")]
     if non_english:
-        gemini_client = _get_gemini_client()
+        gemini_client = get_gemini_client()
         raw_titles = [a["title"] for a in non_english]
         _translate_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         try:
@@ -410,7 +398,7 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
             _translate_exec.shutdown(wait=False)
 
     # Fetch full text from Exa
-    exa_texts = _fetch_exa_texts(new_articles)
+    exa_texts = fetch_exa_texts(new_articles)
 
     # Classify articles: always checks is_about_ai; entity profiles also get
     # primarily_about and entities_mentioned.
@@ -418,7 +406,7 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
     _classify_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         _classify_future = _classify_exec.submit(
-            _classify_entity, new_articles, exa_texts, profile.entities, _get_gemini_client()
+            classify_articles, new_articles, exa_texts, profile.entities, get_gemini_client()
         )
         entity_classifications = _classify_future.result(timeout=120)
         ai_count = sum(1 for v in entity_classifications.values() if v.get("is_about_ai", True))
@@ -441,7 +429,7 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
     _byline_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
     try:
         _byline_future = _byline_exec.submit(
-            _extract_bylines, new_articles, exa_texts, _get_gemini_client()
+            _extract_bylines, new_articles, exa_texts, get_gemini_client()
         )
         bylines = _byline_future.result(timeout=60)
         found = sum(1 for v in bylines.values() if v.get("author_name"))
@@ -469,148 +457,8 @@ def _get_existing_urls(profile: ProfileConfig) -> set[str]:
     return {row.url for row in bq_client.query(sql, job_config=job_config).result()}
 
 
-def _fetch_exa_texts(articles: list[dict]) -> dict[str, str]:
-    """Fetch full article text from Exa in 50-URL batches."""
-    urls = [a["url"] for a in articles]
-    if not urls:
-        return {}
-
-    texts = {}
-    chunk_size = 50
-    for i in range(0, len(urls), chunk_size):
-        chunk = urls[i:i + chunk_size]
-        batch_num = i // chunk_size + 1
-
-        def _exa_call(c, b=batch_num):
-            print(f"Exa batch {b}: step 1 — fetching API key from Secret Manager")
-            client = _get_exa()
-            print(f"Exa batch {b}: step 2 — client ready, calling get_contents for {len(c)} URLs")
-            result = client.get_contents(c, text=True)
-            print(f"Exa batch {b}: step 3 — get_contents returned {len(result.results)} results")
-            return result
-
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        try:
-            future = executor.submit(_exa_call, chunk)
-            response = future.result(timeout=60)
-            for r in response.results:
-                if r.text:
-                    texts[r.url] = r.text
-        except concurrent.futures.TimeoutError:
-            print(f"Exa batch {batch_num}: TIMEOUT after 60s — last step logged above")
-        except Exception as exc:
-            print(f"Exa batch {batch_num}: ERROR — {exc}")
-        finally:
-            executor.shutdown(wait=False)
-
-    print(f"Exa: fetched text for {len(texts)}/{len(urls)} articles")
-    return texts
-
-
-def _classify_entity(
-    articles: list[dict],
-    exa_texts: dict[str, str],
-    entities: dict[str, list[str]],
-    gemini_client,
-) -> dict[str, dict]:
-    """Classify each article using Gemini.
-
-    Always asks is_about_ai (genuine AI topic, not a false keyword match).
-    When entities are provided, also asks primarily_about and entities_mentioned.
-
-    Returns:
-        {url: {"is_about_ai": bool, "primarily_about": str|None, "entities_mentioned": [str]}}
-
-    Runs in a background thread so the caller can apply a timeout.
-    """
-    if not articles:
-        return {}
-
-    entity_names = list(entities.keys())
-    has_entities = bool(entities)
-
-    entity_descriptions = "\n".join(
-        f"- {name} (also referred to as: {', '.join(terms)})"
-        for name, terms in entities.items()
-    ) if has_entities else ""
-
-    result: dict[str, dict] = {}
-    CHUNK_SIZE = 30
-
-    for chunk_start in range(0, len(articles), CHUNK_SIZE):
-        chunk = articles[chunk_start:chunk_start + CHUNK_SIZE]
-        items = []
-        for i, a in enumerate(chunk):
-            text = exa_texts.get(a["url"], "")
-            snippet = ((a.get("title") or "") + " " + text)[:800].strip()
-            items.append(f"{i + 1}. {snippet}")
-
-        if has_entities:
-            prompt = (
-                "You are classifying news articles for an AI monitoring system.\n\n"
-                f"Entities to track:\n{entity_descriptions}\n\n"
-                "For each article determine:\n"
-                "1. is_about_ai: true if this article is genuinely about artificial "
-                "intelligence, ML, or AI products/policy. False if it merely contains "
-                "an AI-related word in a different context (e.g. 'copilot' meaning "
-                "aviation co-pilot, 'Gemini' meaning the horoscope or NASA mission, "
-                "'Claude' meaning a person's name unrelated to AI).\n"
-                "2. primarily_about: the ONE entity this article is primarily about, "
-                f"or null if not primarily about any listed entity. Must be one of: {entity_names}\n"
-                "3. entities_mentioned: list of entities mentioned (even briefly). "
-                f"Each must be one of: {entity_names}\n\n"
-                "Return a JSON array, one entry per article:\n"
-                '[{"index": 1, "is_about_ai": true, "primarily_about": "OpenAI", "entities_mentioned": ["OpenAI", "Anthropic"]}, '
-                '{"index": 2, "is_about_ai": false, "primarily_about": null, "entities_mentioned": []}, ...]\n\n'
-                "Articles:\n" + "\n".join(items)
-            )
-        else:
-            prompt = (
-                "You are classifying news articles for an AI monitoring system.\n\n"
-                "For each article determine:\n"
-                "is_about_ai: true if this article is genuinely about artificial "
-                "intelligence, ML, or AI products/policy. False if it merely contains "
-                "an AI-related word in a different context (e.g. 'copilot' meaning "
-                "aviation co-pilot, 'Gemini' meaning the horoscope or NASA mission, "
-                "'Claude' meaning a person's name unrelated to AI).\n\n"
-                "Return a JSON array, one entry per article:\n"
-                '[{"index": 1, "is_about_ai": true}, {"index": 2, "is_about_ai": false}, ...]\n\n'
-                "Articles:\n" + "\n".join(items)
-            )
-
-        try:
-            response = gemini_client.models.generate_content(
-                model=GEMINI_FLASH_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    max_output_tokens=4096,
-                    temperature=0.0,
-                    response_mime_type="application/json",
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                ),
-            )
-            classifications = json.loads(response.text)
-            for item in classifications:
-                idx = item.get("index", 0) - 1
-                if 0 <= idx < len(chunk):
-                    url = chunk[idx]["url"]
-                    is_about_ai = bool(item.get("is_about_ai", True))
-                    primarily_about = item.get("primarily_about")
-                    if primarily_about not in entity_names:
-                        primarily_about = None
-                    entities_mentioned = [
-                        e for e in item.get("entities_mentioned", [])
-                        if e in entity_names
-                    ]
-                    result[url] = {
-                        "is_about_ai": is_about_ai,
-                        "primarily_about": primarily_about,
-                        "entities_mentioned": entities_mentioned,
-                    }
-        except Exception as exc:
-            print(f"Entity classification error for chunk (non-fatal): {exc}")
-
-    return result
+# Article-text fetch and Gemini classification helpers live in
+# scripts/article_classifier so the daily-report flow can reuse them.
 
 
 def _save_articles(
@@ -1054,7 +902,7 @@ def _handle_spike(
     )
 
     try:
-        client = _get_gemini_client()
+        client = get_gemini_client()
         response = client.models.generate_content(
             model=GEMINI_PRO_MODEL,
             contents=user_prompt,
@@ -1144,7 +992,7 @@ def _handle_spike(
     if not profile.slack_spike_webhook_secret:
         print(f"[{profile.name}/{label}] No spike webhook configured — skipping Slack alert")
         return
-    slack_url = _get_secret(profile.slack_spike_webhook_secret)
+    slack_url = get_secret(profile.slack_spike_webhook_secret)
     payload = {
         "blocks": [
             {
@@ -1216,8 +1064,17 @@ def _run_daily_report():
     from scripts.daily_report import run_report_for_profile
     import datetime as _dt
     report_date = _dt.datetime.now(_dt.timezone.utc).date()
-    gemini_client = _get_gemini_client()
+    gemini_client = get_gemini_client()
     profiles = sorted(p.stem for p in (_here / "profiles").glob("*.toml"))
     print(f"Running daily reports for profiles: {profiles}")
     for profile_name in profiles:
         run_report_for_profile(profile_name, report_date, bq_client, gemini_client)
+
+    # Google News RSS trial — runs after every profile has finished sending
+    # so the trial's network work never delays a user-facing email or Slack
+    # delivery. Trial failures are non-fatal.
+    try:
+        from scripts.news_rss_compare import run_trial_for_ai_news
+        run_trial_for_ai_news(report_date, bq_client)
+    except Exception as exc:
+        print(f"gnews_rss trial failed (non-fatal): {exc}")

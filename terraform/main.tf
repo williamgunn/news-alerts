@@ -41,8 +41,8 @@ resource "google_pubsub_topic" "news_alerts_trigger" {
 # -----------------------------------------------------------------------------
 
 resource "google_cloud_scheduler_job" "news_alerts_schedule" {
-  name     = "news-alerts-schedule"
-  schedule = var.scheduler_cron
+  name      = "news-alerts-schedule"
+  schedule  = var.scheduler_cron
   time_zone = "Etc/UTC"
 
   pubsub_target {
@@ -254,6 +254,69 @@ resource "google_bigquery_table" "spike_log" {
 }
 
 # -----------------------------------------------------------------------------
+# Google News RSS trial results
+#
+# Side-by-side daily Top Stories from the GDELT pipeline and the Google News
+# RSS trial harness (scripts/news_rss_compare.py). Populated by daily_report
+# once per day so we can tally which source produces better Top Stories.
+# -----------------------------------------------------------------------------
+resource "google_bigquery_table" "gnews_trial_results" {
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "gnews_trial_results"
+  deletion_protection = false
+
+  time_partitioning {
+    type  = "DAY"
+    field = "report_date"
+  }
+
+  schema = jsonencode([
+    {
+      name        = "report_date"
+      type        = "DATE"
+      mode        = "REQUIRED"
+      description = "Daily report date these top stories belong to"
+    },
+    {
+      name        = "source"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Pipeline that produced the row: 'gdelt' or 'gnews_rss'"
+    },
+    {
+      name        = "rank"
+      type        = "INT64"
+      mode        = "REQUIRED"
+      description = "1-indexed position within this source's Top Stories list"
+    },
+    {
+      name        = "title"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Article headline"
+    },
+    {
+      name        = "url"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Article URL (Google News wrapper URL for gnews_rss rows; clickable but JS-resolved)"
+    },
+    {
+      name        = "domain"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Publisher domain"
+    },
+    {
+      name        = "created_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When this row was inserted by the daily report"
+    }
+  ])
+}
+
+# -----------------------------------------------------------------------------
 # Media Contacts tables (one per profile)
 # -----------------------------------------------------------------------------
 
@@ -390,17 +453,19 @@ resource "google_project_iam_member" "function_sa_roles" {
 # Stage function code + shared modules into a single directory for the zip.
 resource "null_resource" "function_build" {
   triggers = {
-    main_py          = filemd5("${path.module}/../function/main.py")
-    requirements     = filemd5("${path.module}/../function/requirements.txt")
-    blocked_domains  = filemd5("${path.module}/../blocked_domains.py")
-    news_analytics   = filemd5("${path.module}/../scripts/news_analytics.py")
-    daily_report     = filemd5("${path.module}/../scripts/daily_report.py")
-    feed_ingest      = filemd5("${path.module}/../scripts/feed_ingest.py")
-    slack_notify     = filemd5("${path.module}/../scripts/slack_notify.py")
-    postmark         = filemd5("${path.module}/../scripts/postmark.py")
-    battle_card      = filemd5("${path.module}/../scripts/battle_card.py")
-    scripts_init     = filemd5("${path.module}/../scripts/__init__.py")
-    curated_domains  = filemd5("${path.module}/../deduplicated_domains.csv")
+    main_py            = filemd5("${path.module}/../function/main.py")
+    requirements       = filemd5("${path.module}/../function/requirements.txt")
+    blocked_domains    = filemd5("${path.module}/../blocked_domains.py")
+    news_analytics     = filemd5("${path.module}/../scripts/news_analytics.py")
+    daily_report       = filemd5("${path.module}/../scripts/daily_report.py")
+    feed_ingest        = filemd5("${path.module}/../scripts/feed_ingest.py")
+    slack_notify       = filemd5("${path.module}/../scripts/slack_notify.py")
+    postmark           = filemd5("${path.module}/../scripts/postmark.py")
+    battle_card        = filemd5("${path.module}/../scripts/battle_card.py")
+    article_classifier = filemd5("${path.module}/../scripts/article_classifier.py")
+    news_rss_compare   = filemd5("${path.module}/../scripts/news_rss_compare.py")
+    scripts_init       = filemd5("${path.module}/../scripts/__init__.py")
+    curated_domains    = filemd5("${path.module}/../deduplicated_domains.csv")
     # Report profiles and keyword files — add a new entry here whenever a
     # new profile or keywords file is added so Terraform redeploys the function.
     profile_ai_news      = filemd5("${path.module}/../profiles/ai_news.toml")
@@ -428,6 +493,8 @@ resource "null_resource" "function_build" {
       cp ${path.module}/../scripts/slack_notify.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/postmark.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/battle_card.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/article_classifier.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/news_rss_compare.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../profiles/*.toml ${path.module}/.build/staging/profiles/
       cp ${path.module}/../keywords/*.txt ${path.module}/.build/staging/keywords/
     EOT
@@ -478,13 +545,13 @@ resource "google_cloudfunctions2_function" "news_alerts" {
     service_account_email = google_service_account.function_sa.email
 
     environment_variables = {
-      GCP_PROJECT_ID     = var.project_id
-      GCP_REGION         = var.region
+      GCP_PROJECT_ID      = var.project_id
+      GCP_REGION          = var.region
       BIGQUERY_DATASET_ID = var.bigquery_dataset_id
-TARGET_KEYWORDS    = var.target_keywords
-      Z_SCORE_THRESHOLD  = tostring(var.z_score_threshold)
+      TARGET_KEYWORDS     = var.target_keywords
+      Z_SCORE_THRESHOLD   = tostring(var.z_score_threshold)
       # Standard Google Cloud environment variables for Vertex AI
-      GOOGLE_CLOUD_PROJECT = var.project_id
+      GOOGLE_CLOUD_PROJECT  = var.project_id
       GOOGLE_CLOUD_LOCATION = var.region
     }
 
@@ -492,6 +559,13 @@ TARGET_KEYWORDS    = var.target_keywords
       key        = "EXA_API_KEY"
       project_id = var.project_id
       secret     = google_secret_manager_secret.exa_api_key.secret_id
+      version    = "latest"
+    }
+
+    secret_environment_variables {
+      key        = "POSTMARK_FROM"
+      project_id = var.project_id
+      secret     = "postmark_from_address"
       version    = "latest"
     }
   }

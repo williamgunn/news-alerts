@@ -80,7 +80,20 @@ def load_profile(name: str) -> tuple[list[str], dict, list[str], str | None, lis
         raise ValueError(f"keywords_file '{keywords_file}' is empty.")
 
     entity_config: dict[str, list[str]] = config.get("entities", {})
+
+    # Email recipients: prefer Secret Manager (email_recipients_secret field)
+    # so addresses never land in git.  Fall back to the inline list for
+    # backwards compat / local testing.
     email_recipients: list[str] = config.get("email_recipients", [])
+    email_secret_name = config.get("email_recipients_secret")
+    if email_secret_name and not email_recipients:
+        try:
+            from scripts.slack_notify import get_webhook_url  # reuse SM helper
+            raw = get_webhook_url(email_secret_name)
+            email_recipients = [addr.strip() for addr in raw.split(",") if addr.strip()]
+        except Exception as exc:
+            print(f"WARNING: could not resolve email_recipients_secret '{email_secret_name}': {exc}")
+
     slack_report_webhook_secret: str | None = config.get("slack_report_webhook_secret", "slack_webhook_url")
     supplemental_feeds: list[str] = config.get("supplemental_feeds", [])
 
@@ -904,6 +917,18 @@ def run_report_for_profile(
             gemini_client, profile_name, aggregates, ranked_articles
         )
 
+    # Top Stories source: Google News for profiles in PROFILE_GNEWS_QUERIES
+    # (ai_news, ai_companies); GDELT curated-rank fallback for others and on
+    # fetch failure. Narrative above still runs on the GDELT articles because
+    # Gemini needs exa_text, which GNews wrapper URLs don't provide.
+    from scripts.news_rss_compare import fetch_top_stories_for_profile
+    gnews_top = fetch_top_stories_for_profile(profile_name, entity_config)
+    if gnews_top:
+        print(f"[{profile_name}] Top Stories: {len(gnews_top)} from Google News")
+        top_stories = gnews_top
+    else:
+        top_stories = ranked_articles
+
     print(f"[{profile_name}] Fetching entity metrics...")
     entity_df = news_analytics.get_entity_metrics(bq_client, entity_config, days=1)
     if not entity_df.empty:
@@ -913,7 +938,7 @@ def run_report_for_profile(
         print(f"[{profile_name}] Sending Slack notification...")
         webhook_url = get_webhook_url(slack_report_webhook_secret)
         send_daily_report_slack(
-            report_date, profile_name, aggregates, narrative, ranked_articles,
+            report_date, profile_name, aggregates, narrative, top_stories,
             webhook_url=webhook_url,
             entity_df=entity_df,
             volume_spark=volume_spark, tone_spark=tone_spark,
@@ -925,10 +950,10 @@ def run_report_for_profile(
 
     if email_recipients:
         print(f"[{profile_name}] Sending email to {len(email_recipients)} recipient(s)...")
-        text_report = format_report(report_date, profile_name, aggregates, narrative, ranked_articles,
+        text_report = format_report(report_date, profile_name, aggregates, narrative, top_stories,
                                     newsletter_articles=newsletter_articles)
         html_body = _format_daily_report_html(
-            report_date, profile_name, aggregates, narrative, ranked_articles, entity_df,
+            report_date, profile_name, aggregates, narrative, top_stories, entity_df,
             volume_spark=volume_spark, tone_spark=tone_spark,
             volume_pct_change=volume_pct_change, tone_pct_change=tone_pct_change,
             newsletter_articles=newsletter_articles,
@@ -940,7 +965,7 @@ def run_report_for_profile(
             text_body=text_report,
         )
 
-    return format_report(report_date, profile_name, aggregates, narrative, ranked_articles,
+    return format_report(report_date, profile_name, aggregates, narrative, top_stories,
                          newsletter_articles=newsletter_articles)
 
 

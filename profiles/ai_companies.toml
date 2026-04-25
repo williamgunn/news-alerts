@@ -16,7 +16,7 @@ supplemental_feeds = [
   "https://mistral.ai/news/index.xml",
   "https://www.adept.ai/blog/rss.xml",
 ]
-email_recipients = []  # add recipient addresses here
+email_recipients_secret = "email_recipients_ai_companies"
 slack_spike_webhook_secret = "slack_webhook_url"
 slack_report_webhook_secret = "slack_webhook_url"
 

@@ -18,17 +18,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts.news_analytics import GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL, GEMINI_LOCATION
 
 KEYWORD = "artificial intelligence"
-PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
-EXA_API_KEY = os.environ.get("EXA_API_KEY")
-REGION = os.environ.get("GCP_REGION", GEMINI_LOCATION)
-
-if not PROJECT_ID or not EXA_API_KEY:
-    print("Set GCP_PROJECT_ID and EXA_API_KEY environment variables.")
-    sys.exit(1)
-
-exa = Exa(EXA_API_KEY)
-client = genai.Client(vertexai=True, project=PROJECT_ID, location=REGION)
 MODELS = [GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL]
+
+# Clients are constructed lazily inside main() so importing this module has no
+# side effects (pytest collects the file but finds no test_* functions).
+exa: "Exa | None" = None
+client: "genai.Client | None" = None
 
 SYSTEM_INSTRUCTION = """You are an expert senior news editor. A specific keyword \
 has just seen a statistical spike in news coverage. Your job is to read the provided \
@@ -95,6 +90,16 @@ def summarize_with_gemini(model_name, results):
 
 
 def main():
+    global exa, client
+    project_id = os.environ.get("GCP_PROJECT_ID")
+    exa_api_key = os.environ.get("EXA_API_KEY")
+    region = os.environ.get("GCP_REGION", GEMINI_LOCATION)
+    if not project_id or not exa_api_key:
+        print("Set GCP_PROJECT_ID and EXA_API_KEY environment variables.")
+        sys.exit(1)
+    exa = Exa(exa_api_key)
+    client = genai.Client(vertexai=True, project=project_id, location=region)
+
     # Use the full collection window: earliest record to now
     start = datetime(2026, 2, 9, 22, 30, 0, tzinfo=timezone.utc)
     end = datetime.now(timezone.utc)

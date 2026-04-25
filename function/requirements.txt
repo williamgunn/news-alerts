@@ -7,3 +7,4 @@ exa-py
 pandas
 tabulate
 requests
+feedparser
