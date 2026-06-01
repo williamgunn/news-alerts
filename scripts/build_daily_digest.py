@@ -6,11 +6,11 @@ For each active subscriber:
      are ignored. A per-user, per-domain Bayesian-smoothed score is also
      computed from explicit "fewer from {domain}" feedback plus story ratings
      aggregated by domain.
-  2. Pull fresh candidates from article_log (past CANDIDATE_HOURS), filtered
-     by Tranco rank and BLOCKED_URLS, with anti-repeat against story_impressions
-     so any story shown to this user before is excluded forever. Candidates
-     are joined to article_embeddings; any missing embeddings are computed
-     and inserted on the fly.
+  2. Candidates are pulled from article_log (past CANDIDATE_HOURS) once per
+     run, filtered by Tranco rank and BLOCKED_URLS, joined to
+     article_embeddings (missing embeddings computed and inserted on the fly).
+     Each subscriber then gets per-user anti-repeat against story_impressions
+     in Python, so any story shown to them before is excluded forever.
   3. Score each candidate: cosine(candidate, taste) + DOMAIN_WEIGHT * domain_score.
      Pick up to EXPLOIT_SLOTS whose score exceeds EXPLOIT_THRESHOLD, subject
      to MAX_EXPLOIT_PER_BUCKET diversity. Always pick EXPLORE_SLOTS more from
@@ -261,15 +261,16 @@ def compute_domain_prefs(bq: bigquery.Client) -> dict[str, dict[str, float]]:
     return out
 
 
-def fetch_candidates_for_user(
-    bq: bigquery.Client, user_id: str, hours: int
-) -> list[dict]:
-    """Fresh candidates (past `hours` hours) the user hasn't seen.
+def fetch_candidates(bq: bigquery.Client, hours: int) -> list[dict]:
+    """All fresh candidates (past `hours` hours) passing the quality filters.
 
     Quality filter: title present, topic_bucket present, Tranco top
-    TRANCO_RANK_CUTOFF, not in BLOCKED_URLS. Anti-repeat: any URL already
-    in story_impressions for this user is excluded forever. Embeddings are
-    left-joined; missing ones are computed lazily by the caller.
+    TRANCO_RANK_CUTOFF, not in BLOCKED_URLS. Embeddings are left-joined;
+    missing ones are computed lazily by the caller.
+
+    Per-user anti-repeat is applied in Python by the caller (see
+    `fetch_seen_urls`), so this scan runs once per digest rather than once
+    per subscriber.
     """
     blocked_clauses = " AND ".join(
         f"a.url NOT LIKE '%{d}%'" for d in BLOCKED_URLS
@@ -285,14 +286,11 @@ def fetch_candidates_for_user(
           FROM `{PROJECT_ID}.{DATASET}.article_log` a
           LEFT JOIN `{PROJECT_ID}.{DATASET}.tranco_top1m` t
             ON a.domain = t.domain
-          LEFT JOIN `{PROJECT_ID}.{DATASET}.story_impressions` si
-            ON si.user_id = @user_id AND si.url = a.url
           WHERE a.discovered_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR)
             AND a.topic_bucket IS NOT NULL
             AND a.title IS NOT NULL
             AND t.rank IS NOT NULL
             AND t.rank <= @tranco_cutoff
-            AND si.url IS NULL
             AND {blocked_clauses}
           GROUP BY a.url
         )
@@ -302,7 +300,6 @@ def fetch_candidates_for_user(
           ON emb.url = e.url AND emb.model = @model_id
     """
     params = [
-        bigquery.ScalarQueryParameter("user_id", "STRING", user_id),
         bigquery.ScalarQueryParameter("hours", "INT64", hours),
         bigquery.ScalarQueryParameter("tranco_cutoff", "INT64", TRANCO_RANK_CUTOFF),
         bigquery.ScalarQueryParameter("model_id", "STRING", EMBED_MODEL_ID),
@@ -311,6 +308,21 @@ def fetch_candidates_for_user(
         sql, job_config=bigquery.QueryJobConfig(query_parameters=params)
     ).result()
     return [dict(r) for r in rows]
+
+
+def fetch_seen_urls(bq: bigquery.Client) -> dict[str, set[str]]:
+    """{user_id: {urls already shown to this user}} across all past digests.
+
+    Drives per-user anti-repeat: a story shown to a user once is excluded
+    from their future digests forever. Fetched once per run and intersected
+    against the shared candidate set in Python.
+    """
+    sql = f"""
+        SELECT user_id, ARRAY_AGG(DISTINCT url) AS urls
+        FROM `{PROJECT_ID}.{DATASET}.story_impressions`
+        GROUP BY user_id
+    """
+    return {r["user_id"]: set(r["urls"]) for r in bq.query(sql).result()}
 
 
 def ensure_candidate_embeddings(
@@ -567,6 +579,13 @@ def run_for_all_subscribers(
     if not dry_run:
         ensure_postmark_from()
 
+    # Candidates and their embeddings are shared across all subscribers, so
+    # fetch and embed them once; per-user anti-repeat is applied in Python.
+    all_candidates = fetch_candidates(bq, candidate_hours)
+    ensure_candidate_embeddings(bq, all_candidates)
+    seen_by_user = fetch_seen_urls(bq)
+    print(f"Fetched {len(all_candidates)} candidate(s) from the past {candidate_hours}h.")
+
     sent_at = utc_now_iso()
     subject_date = digest_id.removeprefix("daily-")
     subject = f"News Alerts — {subject_date}"
@@ -578,8 +597,8 @@ def run_for_all_subscribers(
         taste = taste_vectors.get(sub["user_id"])
         coverage = bucket_coverage.get(sub["user_id"], {})
         domain_prefs = domain_prefs_all.get(sub["user_id"], {})
-        candidates = fetch_candidates_for_user(bq, sub["user_id"], candidate_hours)
-        ensure_candidate_embeddings(bq, candidates)
+        seen = seen_by_user.get(sub["user_id"], set())
+        candidates = [c for c in all_candidates if c["url"] not in seen]
         by_bucket, slots = pick_for_user(
             taste, coverage, domain_prefs, candidates, rng,
             show_scores=show_scores,
