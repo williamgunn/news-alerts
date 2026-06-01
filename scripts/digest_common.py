@@ -20,6 +20,7 @@ from urllib.parse import urlencode
 from google.cloud import bigquery, secretmanager
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from blocked_domains import build_blocked_url_filter_sql  # noqa: E402
 from scripts import postmark as postmark_module  # noqa: E402
 from scripts.article_classifier import TOPIC_BUCKETS  # noqa: E402
 from scripts.personalization import make_token, story_id_for_url  # noqa: E402
@@ -30,6 +31,7 @@ HMAC_SECRET_NAME = "personalization_hmac_key"
 POSTMARK_FROM_SECRET = "postmark_from_address"
 RATING_VALUES = ("positive", "neutral", "negative")
 EMOJI = {"positive": "👍", "neutral": "😐", "negative": "👎"}
+TRANCO_RANK_CUTOFF = 100_000  # quality filter — established sources only
 
 
 def get_secret(secret_id: str) -> str:
@@ -38,6 +40,38 @@ def get_secret(secret_id: str) -> str:
     return client.access_secret_version(
         request={"name": name}
     ).payload.data.decode("UTF-8")
+
+
+def eligible_articles_cte(interval_sql: str) -> str:
+    """SQL body for the shared `eligible` CTE used by the digest builders.
+
+    Emits deduped article_log rows discovered within `interval_sql` (e.g.
+    'INTERVAL @hours HOUR' or 'INTERVAL @days DAY') that pass the common
+    quality filters: title and topic_bucket present, domain in the Tranco
+    top TRANCO_RANK_CUTOFF, and not in BLOCKED_URLS. Callers wrap it in
+    `WITH eligible AS ( ... )` and layer their own selection/sampling on top.
+
+    This is the single definition of "a quality candidate" the daily and
+    training digests must agree on; keep it here rather than inlined per
+    builder so the two can't silently drift.
+    """
+    return f"""
+        SELECT
+          a.url,
+          ANY_VALUE(a.title) AS title,
+          ANY_VALUE(a.domain) AS domain,
+          ANY_VALUE(a.topic_bucket) AS topic_bucket
+        FROM `{PROJECT_ID}.{DATASET}.article_log` a
+        LEFT JOIN `{PROJECT_ID}.{DATASET}.tranco_top1m` t
+          ON a.domain = t.domain
+        WHERE a.discovered_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), {interval_sql})
+          AND a.topic_bucket IS NOT NULL
+          AND a.title IS NOT NULL
+          AND t.rank IS NOT NULL
+          AND t.rank <= {TRANCO_RANK_CUTOFF}
+          {build_blocked_url_filter_sql("a.url")}
+        GROUP BY a.url
+    """
 
 
 def fetch_active_subscribers(bq: bigquery.Client) -> list[dict]:

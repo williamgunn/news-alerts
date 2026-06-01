@@ -45,7 +45,6 @@ PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
 os.environ.setdefault("GCP_PROJECT_ID", PROJECT_ID)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from blocked_domains import BLOCKED_URLS  # noqa: E402
 from scripts import postmark as postmark_module  # noqa: E402
 from scripts.article_classifier import (  # noqa: E402
     EMBED_MODEL_ID,
@@ -55,6 +54,7 @@ from scripts.article_classifier import (  # noqa: E402
 from scripts.digest_common import (  # noqa: E402
     DATASET,
     HMAC_SECRET_NAME,
+    eligible_articles_cte,
     ensure_postmark_from,
     fetch_active_subscribers,
     get_secret,
@@ -71,7 +71,6 @@ EXPLOIT_THRESHOLD = 0.0          # final_score must be > this for exploits
 MAX_EXPLOIT_PER_BUCKET = 2       # diversity cap: at most N exploit picks from any one bucket
 LOW_COVERAGE_N = 5               # bucket counts as "low coverage" if user has < N ratings
 CANDIDATE_HOURS = 48             # how far back to pull fresh candidates
-TRANCO_RANK_CUTOFF = 100_000     # quality filter — established sources only
 SMOOTHING_PRIOR = 5              # Bayesian prior strength: pulls per-domain scores toward 0
 DOMAIN_WEIGHT = 1.0              # how strongly domain score reweights centroid score
 
@@ -264,36 +263,16 @@ def compute_domain_prefs(bq: bigquery.Client) -> dict[str, dict[str, float]]:
 def fetch_candidates(bq: bigquery.Client, hours: int) -> list[dict]:
     """All fresh candidates (past `hours` hours) passing the quality filters.
 
-    Quality filter: title present, topic_bucket present, Tranco top
-    TRANCO_RANK_CUTOFF, not in BLOCKED_URLS. Embeddings are left-joined;
-    missing ones are computed lazily by the caller.
+    Quality filter is the shared `eligible_articles_cte` (title and
+    topic_bucket present, Tranco-ranked, not blocked). Embeddings are
+    left-joined; missing ones are computed lazily by the caller.
 
     Per-user anti-repeat is applied in Python by the caller (see
     `fetch_seen_urls`), so this scan runs once per digest rather than once
     per subscriber.
     """
-    blocked_clauses = " AND ".join(
-        f"a.url NOT LIKE '%{d}%'" for d in BLOCKED_URLS
-    ) or "TRUE"
-
     sql = f"""
-        WITH eligible AS (
-          SELECT
-            a.url,
-            ANY_VALUE(a.title) AS title,
-            ANY_VALUE(a.domain) AS domain,
-            ANY_VALUE(a.topic_bucket) AS topic_bucket
-          FROM `{PROJECT_ID}.{DATASET}.article_log` a
-          LEFT JOIN `{PROJECT_ID}.{DATASET}.tranco_top1m` t
-            ON a.domain = t.domain
-          WHERE a.discovered_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @hours HOUR)
-            AND a.topic_bucket IS NOT NULL
-            AND a.title IS NOT NULL
-            AND t.rank IS NOT NULL
-            AND t.rank <= @tranco_cutoff
-            AND {blocked_clauses}
-          GROUP BY a.url
-        )
+        WITH eligible AS ({eligible_articles_cte("INTERVAL @hours HOUR")})
         SELECT e.url, e.title, e.domain, e.topic_bucket, emb.embedding AS embedding
         FROM eligible e
         LEFT JOIN `{PROJECT_ID}.{DATASET}.article_embeddings` emb
@@ -301,7 +280,6 @@ def fetch_candidates(bq: bigquery.Client, hours: int) -> list[dict]:
     """
     params = [
         bigquery.ScalarQueryParameter("hours", "INT64", hours),
-        bigquery.ScalarQueryParameter("tranco_cutoff", "INT64", TRANCO_RANK_CUTOFF),
         bigquery.ScalarQueryParameter("model_id", "STRING", EMBED_MODEL_ID),
     ]
     rows = bq.query(

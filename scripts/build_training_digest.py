@@ -29,12 +29,12 @@ PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
 os.environ.setdefault("GCP_PROJECT_ID", PROJECT_ID)
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from blocked_domains import BLOCKED_URLS  # noqa: E402
 from scripts import postmark as postmark_module  # noqa: E402
 from scripts.article_classifier import TOPIC_BUCKETS  # noqa: E402
 from scripts.digest_common import (  # noqa: E402
     DATASET,
     HMAC_SECRET_NAME,
+    eligible_articles_cte,
     ensure_postmark_from,
     fetch_active_subscribers,
     get_secret,
@@ -42,8 +42,6 @@ from scripts.digest_common import (  # noqa: E402
     render_email,
     utc_now_iso,
 )
-
-TRANCO_RANK_CUTOFF = 100_000
 
 INTRO_HTML_TEMPLATE = (
     "<p>Hi {name},</p>"
@@ -86,32 +84,12 @@ def sample_stories_per_bucket(
 ) -> dict[str, list[dict]]:
     """Stratified random sample: up to per_bucket stories per topic_bucket.
 
-    Quality filter: domain in tranco top TRANCO_RANK_CUTOFF, not in
-    BLOCKED_URLS, has a title, has a topic_bucket. Each URL appears once
-    even if it was logged under multiple profiles.
+    Quality filter is the shared `eligible_articles_cte` (Tranco-ranked, not
+    blocked, has a title and a topic_bucket). Each URL appears once even if it
+    was logged under multiple profiles.
     """
-    blocked_clauses = " AND ".join(
-        f"a.url NOT LIKE '%{d}%'" for d in BLOCKED_URLS
-    ) or "TRUE"
-
     sql = f"""
-        WITH eligible AS (
-          SELECT
-            a.url,
-            ANY_VALUE(a.title) AS title,
-            ANY_VALUE(a.domain) AS domain,
-            ANY_VALUE(a.topic_bucket) AS topic_bucket
-          FROM `{PROJECT_ID}.{DATASET}.article_log` a
-          LEFT JOIN `{PROJECT_ID}.{DATASET}.tranco_top1m` t
-            ON a.domain = t.domain
-          WHERE a.discovered_at >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL @days DAY)
-            AND a.topic_bucket IS NOT NULL
-            AND a.title IS NOT NULL
-            AND t.rank IS NOT NULL
-            AND t.rank <= @tranco_cutoff
-            AND {blocked_clauses}
-          GROUP BY a.url
-        )
+        WITH eligible AS ({eligible_articles_cte("INTERVAL @days DAY")})
         SELECT url, title, domain, topic_bucket
         FROM (
           SELECT
@@ -124,7 +102,6 @@ def sample_stories_per_bucket(
     """
     params = [
         bigquery.ScalarQueryParameter("days", "INT64", days),
-        bigquery.ScalarQueryParameter("tranco_cutoff", "INT64", TRANCO_RANK_CUTOFF),
         bigquery.ScalarQueryParameter("per_bucket", "INT64", per_bucket),
     ]
     by_bucket: dict[str, list[dict]] = {}

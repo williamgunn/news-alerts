@@ -41,17 +41,20 @@ def build_blocked_title_filter_sql(keywords: list[str] = ()) -> str:
     return f"AND NOT REGEXP_CONTAINS(LOWER(Extras), r'{pattern}')"
 
 
-def build_blocked_url_filter_sql():
+def build_blocked_url_filter_sql(column: str = "DocumentIdentifier"):
     """Return a SQL AND clause that excludes all blocked domains.
 
-    Suitable for inserting into a BigQuery WHERE clause, e.g.:
+    `column` is the URL-bearing column to match against — defaults to GDELT's
+    `DocumentIdentifier`; digest queries pass `a.url` (article_log). Suitable
+    for inserting into a BigQuery WHERE clause, e.g.:
         WHERE _PARTITIONTIME = ...
           {domain_filter}
+    Returns an empty string when the blocklist is empty.
     """
     if not BLOCKED_URLS:
         return ""
     conditions = " AND ".join(
-        f"DocumentIdentifier NOT LIKE '%{d}%'" for d in BLOCKED_URLS
+        f"{column} NOT LIKE '%{d}%'" for d in BLOCKED_URLS
     )
     return f"AND {conditions}"
 
