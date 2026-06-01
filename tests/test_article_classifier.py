@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import article_classifier
 from scripts.article_classifier import (
     CLASSIFY_CHUNK_SIZE,
+    TOPIC_BUCKETS,
     _build_classification_prompt,
     classify_articles,
     fetch_exa_texts,
@@ -48,8 +49,8 @@ def test_single_chunk_no_entities():
         {"url": "https://b.example/2", "title": "Chuck Norris movie marathon"},
     ]
     payload = json.dumps([
-        {"index": 1, "is_about_ai": True},
-        {"index": 2, "is_about_ai": False},
+        {"index": 1, "is_about_ai": True, "topic_bucket": "product"},
+        {"index": 2, "is_about_ai": False, "topic_bucket": None},
     ])
     gemini = _make_gemini_mock([payload])
 
@@ -57,10 +58,12 @@ def test_single_chunk_no_entities():
 
     assert result == {
         "https://a.example/1": {
-            "is_about_ai": True, "primarily_about": None, "entities_mentioned": []
+            "is_about_ai": True, "primarily_about": None,
+            "entities_mentioned": [], "topic_bucket": "product",
         },
         "https://b.example/2": {
-            "is_about_ai": False, "primarily_about": None, "entities_mentioned": []
+            "is_about_ai": False, "primarily_about": None,
+            "entities_mentioned": [], "topic_bucket": None,
         },
     }
     assert gemini.models.generate_content.call_count == 1
@@ -182,6 +185,45 @@ def test_exa_text_appears_in_prompt():
     prompt = _build_classification_prompt(articles, exa_texts, entities={})
     assert "Title" in prompt
     assert "Body text about AI safety" in prompt
+
+
+def test_topic_bucket_unknown_coerced_to_none():
+    """Gemini returning a bucket name we don't recognize should land as None,
+    not propagate an arbitrary string into the stories table."""
+    articles = [
+        {"url": "https://a.example/1", "title": "Headline A"},
+        {"url": "https://b.example/2", "title": "Headline B"},
+    ]
+    payload = json.dumps([
+        {"index": 1, "is_about_ai": True, "topic_bucket": "policy"},
+        {"index": 2, "is_about_ai": True, "topic_bucket": "geopolitics"},  # not in taxonomy
+    ])
+    gemini = _make_gemini_mock([payload])
+
+    result = classify_articles(articles, exa_texts={}, gemini_client=gemini)
+    assert result["https://a.example/1"]["topic_bucket"] == "policy"
+    assert result["https://b.example/2"]["topic_bucket"] is None
+
+
+def test_topic_bucket_missing_defaults_to_none():
+    """Missing topic_bucket key should land as None (not raise, not default
+    to an arbitrary bucket)."""
+    articles = [{"url": "https://a.example/1", "title": "Headline"}]
+    payload = json.dumps([{"index": 1, "is_about_ai": True}])
+    gemini = _make_gemini_mock([payload])
+
+    result = classify_articles(articles, exa_texts={}, gemini_client=gemini)
+    assert result["https://a.example/1"]["topic_bucket"] is None
+
+
+def test_topic_bucket_descriptions_in_prompt():
+    """The prompt should list every bucket name and its description so the
+    model has guidance on how to choose."""
+    articles = [{"url": "https://a.example/1", "title": "Headline"}]
+    prompt = _build_classification_prompt(articles, exa_texts={}, entities={})
+    for name, desc in TOPIC_BUCKETS.items():
+        assert f'"{name}"' in prompt
+        assert desc in prompt
 
 
 def test_index_out_of_bounds_silently_dropped():

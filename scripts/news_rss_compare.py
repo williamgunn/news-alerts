@@ -51,6 +51,7 @@ from google.cloud import bigquery
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from blocked_domains import BLOCKED_URLS
 from scripts.article_classifier import classify_articles
+from scripts.feed_ingest import _extract_domain
 
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
@@ -181,16 +182,6 @@ def fetch_gnews_rss(
     return articles
 
 
-def _extract_domain(url: str) -> str:
-    if not url:
-        return ""
-    try:
-        host = urlparse(url).hostname or ""
-        return host.removeprefix("www.")
-    except Exception:
-        return ""
-
-
 def _parse_pubdate(s: str) -> datetime.datetime | None:
     """Parse an RFC822 pubDate string into a UTC datetime, or None on failure."""
     if not s:
@@ -299,7 +290,7 @@ def select_gnews_top_stories(
         survivors.append(a)
         if len(survivors) >= k:
             break
-    return survivors[:k]
+    return survivors
 
 
 # ---------------------------------------------------------------------------

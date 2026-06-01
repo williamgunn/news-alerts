@@ -5,6 +5,7 @@ google-cloud-secret-manager
 google-genai
 exa-py
 pandas
+numpy
 tabulate
 requests
 feedparser

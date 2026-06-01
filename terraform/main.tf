@@ -28,6 +28,19 @@ resource "google_secret_manager_secret_version" "exa_api_key" {
   secret_data = var.exa_api_key
 }
 
+# HMAC key used by the redirector to verify rating-link tokens. The secret
+# resource is managed by Terraform; the *version* (the actual key bytes)
+# is added manually so the random key never lives in tfvars or state. To
+# create a version after `terraform apply`:
+#   openssl rand -base64 32 | gcloud secrets versions add personalization_hmac_key \
+#     --project=<project_id> --data-file=-
+resource "google_secret_manager_secret" "personalization_hmac_key" {
+  secret_id = "personalization_hmac_key"
+  replication {
+    auto {}
+  }
+}
+
 # -----------------------------------------------------------------------------
 # Pub/Sub
 # -----------------------------------------------------------------------------
@@ -55,10 +68,27 @@ resource "google_cloud_scheduler_job" "daily_report_schedule" {
   name      = "daily-report-schedule"
   schedule  = "0 8 * * *"
   time_zone = "America/Los_Angeles"
+  # Paused 2026-05-12: superseded by the personalized daily_digest. The
+  # narrative-report code paths in function/main.py and scripts/daily_report.py
+  # remain intact so this can be flipped back on by setting paused = false.
+  paused    = true
 
   pubsub_target {
     topic_name = google_pubsub_topic.news_alerts_trigger.id
     data       = base64encode("{\"mode\": \"daily_report\"}")
+  }
+}
+
+# Personalized rating-driven digest. Fires before daily_report_schedule so
+# the function (max_instance_count=1) has time to finish before the next job.
+resource "google_cloud_scheduler_job" "daily_digest_schedule" {
+  name      = "daily-digest-schedule"
+  schedule  = "0 7 * * *"
+  time_zone = "America/Los_Angeles"
+
+  pubsub_target {
+    topic_name = google_pubsub_topic.news_alerts_trigger.id
+    data       = base64encode("{\"mode\": \"daily_digest\"}")
   }
 }
 
@@ -196,6 +226,12 @@ resource "google_bigquery_table" "article_log" {
       type        = "STRING"
       mode        = "NULLABLE"
       description = "Profile topic label (e.g. ai companies, ai safety)"
+    },
+    {
+      name        = "topic_bucket"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Per-story topic taxonomy label (Gemini-classified): policy, product, research, business, safety, hardware, applications, social, or NULL if none fit"
     }
   ])
 }
@@ -419,6 +455,289 @@ resource "google_bigquery_table" "media_contacts" {
 }
 
 # -----------------------------------------------------------------------------
+# Personalization: subscribers, impressions, ratings
+# -----------------------------------------------------------------------------
+# subscribers   — who can rate (mutable; small)
+# story_impressions — what was sent to whom (append-only; partitioned by sent_at)
+# ratings       — explicit 3-emoji rating responses (append-only; latest-wins
+#                 per (user_id, story_id, digest_id) by rated_at DESC)
+#
+# story_id is a stable hash of the article URL, computed identically by the
+# email sender and the redirector (defined in scripts/personalization.py).
+# Both impressions and ratings carry digest_id so the same story can be sent
+# and re-rated across multiple digests without ambiguity.
+# -----------------------------------------------------------------------------
+
+resource "google_bigquery_table" "subscribers" {
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "subscribers"
+  deletion_protection = false
+
+  lifecycle {
+    ignore_changes = [schema]
+  }
+
+  schema = jsonencode([
+    {
+      name        = "user_id"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Stable opaque identifier (e.g. UUID). Never an email; safe to embed in URLs."
+    },
+    {
+      name        = "email"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Recipient email address. Lookup key only; never appears in URLs or tokens."
+    },
+    {
+      name        = "status"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "active | unsubscribed"
+    },
+    {
+      name        = "created_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When the subscriber was added"
+    },
+    {
+      name        = "updated_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "Last modification timestamp (e.g. status change)"
+    },
+    {
+      name        = "display_name"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Optional friendly name for greetings/debugging"
+    }
+  ])
+}
+
+resource "google_bigquery_table" "story_impressions" {
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "story_impressions"
+  deletion_protection = false
+
+  time_partitioning {
+    type  = "DAY"
+    field = "sent_at"
+  }
+
+  clustering = ["user_id", "story_id"]
+
+  lifecycle {
+    ignore_changes = [schema]
+  }
+
+  schema = jsonencode([
+    {
+      name        = "sent_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When the digest containing this story was sent (partition field)"
+    },
+    {
+      name        = "user_id"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Recipient. References subscribers.user_id"
+    },
+    {
+      name        = "story_id"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Stable hash of the article URL; computed identically by sender and redirector"
+    },
+    {
+      name        = "url"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Full article URL (joins to article_log.url)"
+    },
+    {
+      name        = "digest_id"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Identifies the digest send (e.g. 'training-2026-04-27', 'daily-2026-04-28')"
+    },
+    {
+      name        = "position"
+      type        = "INT64"
+      mode        = "NULLABLE"
+      description = "1-indexed order within the digest, for analyzing position bias"
+    },
+    {
+      name        = "topic_bucket"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Denormalized topic_bucket from article_log; saves a join for rating analysis"
+    }
+  ])
+}
+
+# article_embeddings — cached embedding vectors for article titles, used by
+# the centroid scorer in build_daily_digest.py. Computed lazily at digest
+# time and backfilled for historical rated URLs via
+# scripts/backfill_article_embeddings.py. Model identifier is stored so
+# rows from different models coexist without ambiguity.
+resource "google_bigquery_table" "article_embeddings" {
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "article_embeddings"
+  deletion_protection = false
+
+  time_partitioning {
+    type  = "DAY"
+    field = "embedded_at"
+  }
+
+  clustering = ["url"]
+
+  lifecycle {
+    ignore_changes = [schema]
+  }
+
+  schema = jsonencode([
+    {
+      name        = "url"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Article URL (joins to article_log.url)"
+    },
+    {
+      name        = "embedding"
+      type        = "FLOAT64"
+      mode        = "REPEATED"
+      description = "Embedding vector of the article title (and optional snippet)"
+    },
+    {
+      name        = "model"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Embedding model identifier (e.g. gemini-embedding-001@768)"
+    },
+    {
+      name        = "embedded_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When this embedding was computed"
+    }
+  ])
+}
+
+# domain_ratings — explicit per-domain feedback ("fewer from {domain}").
+# Separate from story ratings so a topic-positive/source-negative story
+# isn't conflated with a neutral or negative story rating.
+resource "google_bigquery_table" "domain_ratings" {
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "domain_ratings"
+  deletion_protection = false
+
+  time_partitioning {
+    type  = "DAY"
+    field = "rated_at"
+  }
+
+  clustering = ["user_id", "domain"]
+
+  lifecycle {
+    ignore_changes = [schema]
+  }
+
+  schema = jsonencode([
+    {
+      name        = "rated_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When the domain feedback was recorded (partition field)"
+    },
+    {
+      name        = "user_id"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Who clicked. References subscribers.user_id"
+    },
+    {
+      name        = "domain"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "The domain the user wants fewer (or more) of"
+    },
+    {
+      name        = "digest_id"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Digest the click came from, for analytics"
+    },
+    {
+      name        = "story_id"
+      type        = "STRING"
+      mode        = "NULLABLE"
+      description = "Specific story the click came from, for analytics"
+    },
+    {
+      name        = "signal"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "down | up (currently only 'down' is exposed)"
+    }
+  ])
+}
+
+resource "google_bigquery_table" "ratings" {
+  dataset_id          = google_bigquery_dataset.news_alerts.dataset_id
+  table_id            = "ratings"
+  deletion_protection = false
+
+  time_partitioning {
+    type  = "DAY"
+    field = "rated_at"
+  }
+
+  clustering = ["user_id", "story_id"]
+
+  lifecycle {
+    ignore_changes = [schema]
+  }
+
+  schema = jsonencode([
+    {
+      name        = "rated_at"
+      type        = "TIMESTAMP"
+      mode        = "REQUIRED"
+      description = "When the rating was recorded (partition field)"
+    },
+    {
+      name        = "user_id"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Who rated. References subscribers.user_id"
+    },
+    {
+      name        = "story_id"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Stable hash of the article URL (joins to story_impressions.story_id)"
+    },
+    {
+      name        = "digest_id"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "Which digest this rating responds to. Allows the same story to be re-rated across digests."
+    },
+    {
+      name        = "rating"
+      type        = "STRING"
+      mode        = "REQUIRED"
+      description = "positive | neutral | negative (3-emoji scale)"
+    }
+  ])
+}
+
+# -----------------------------------------------------------------------------
 # Service Account & IAM
 # -----------------------------------------------------------------------------
 
@@ -464,6 +783,9 @@ resource "null_resource" "function_build" {
     battle_card        = filemd5("${path.module}/../scripts/battle_card.py")
     article_classifier = filemd5("${path.module}/../scripts/article_classifier.py")
     news_rss_compare   = filemd5("${path.module}/../scripts/news_rss_compare.py")
+    personalization    = filemd5("${path.module}/../scripts/personalization.py")
+    digest_common      = filemd5("${path.module}/../scripts/digest_common.py")
+    build_daily_digest = filemd5("${path.module}/../scripts/build_daily_digest.py")
     scripts_init       = filemd5("${path.module}/../scripts/__init__.py")
     curated_domains    = filemd5("${path.module}/../deduplicated_domains.csv")
     # Report profiles and keyword files — add a new entry here whenever a
@@ -495,6 +817,9 @@ resource "null_resource" "function_build" {
       cp ${path.module}/../scripts/battle_card.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/article_classifier.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../scripts/news_rss_compare.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/personalization.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/digest_common.py ${path.module}/.build/staging/scripts/
+      cp ${path.module}/../scripts/build_daily_digest.py ${path.module}/.build/staging/scripts/
       cp ${path.module}/../profiles/*.toml ${path.module}/.build/staging/profiles/
       cp ${path.module}/../keywords/*.txt ${path.module}/.build/staging/keywords/
     EOT
@@ -553,6 +878,8 @@ resource "google_cloudfunctions2_function" "news_alerts" {
       # Standard Google Cloud environment variables for Vertex AI
       GOOGLE_CLOUD_PROJECT  = var.project_id
       GOOGLE_CLOUD_LOCATION = var.region
+      # Used by the daily_digest dispatch in main.py to build rating links.
+      REDIRECTOR_URI = google_cloudfunctions2_function.redirector.service_config[0].uri
     }
 
     secret_environment_variables {
@@ -574,5 +901,92 @@ resource "google_cloudfunctions2_function" "news_alerts" {
     trigger_region = var.region
     event_type     = "google.cloud.pubsub.topic.v1.messagePublished"
     pubsub_topic   = google_pubsub_topic.news_alerts_trigger.id
+    retry_policy   = "RETRY_POLICY_DO_NOT_RETRY"
   }
+}
+
+# -----------------------------------------------------------------------------
+# Redirector function (HTTP, public)
+# -----------------------------------------------------------------------------
+# Public HTTP endpoint that receives rating-link clicks from the email,
+# verifies an HMAC token, and writes a row to the ratings table.
+#
+# Reuses google_storage_bucket.function_bucket for the source zip and
+# google_service_account.function_sa for runtime identity (the SA already
+# has bigquery.dataEditor and secretmanager.secretAccessor).
+# -----------------------------------------------------------------------------
+
+resource "null_resource" "redirector_build" {
+  triggers = {
+    main_py         = filemd5("${path.module}/../function_redirector/main.py")
+    requirements    = filemd5("${path.module}/../function_redirector/requirements.txt")
+    personalization = filemd5("${path.module}/../scripts/personalization.py")
+    scripts_init    = filemd5("${path.module}/../scripts/__init__.py")
+  }
+
+  provisioner "local-exec" {
+    command = <<-EOT
+      rm -rf ${path.module}/.build/redirector_staging
+      mkdir -p ${path.module}/.build/redirector_staging/scripts
+      cp ${path.module}/../function_redirector/main.py ${path.module}/.build/redirector_staging/
+      cp ${path.module}/../function_redirector/requirements.txt ${path.module}/.build/redirector_staging/
+      cp ${path.module}/../scripts/__init__.py ${path.module}/.build/redirector_staging/scripts/
+      cp ${path.module}/../scripts/personalization.py ${path.module}/.build/redirector_staging/scripts/
+    EOT
+  }
+}
+
+data "archive_file" "redirector_source" {
+  type        = "zip"
+  source_dir  = "${path.module}/.build/redirector_staging"
+  output_path = "${path.module}/.build/redirector-source.zip"
+  depends_on  = [null_resource.redirector_build]
+}
+
+resource "google_storage_bucket_object" "redirector_source" {
+  name   = "redirector-source-${data.archive_file.redirector_source.output_md5}.zip"
+  bucket = google_storage_bucket.function_bucket.name
+  source = data.archive_file.redirector_source.output_path
+}
+
+resource "google_cloudfunctions2_function" "redirector" {
+  name     = "news-alerts-redirector"
+  location = var.region
+
+  build_config {
+    runtime     = "python311"
+    entry_point = "main"
+
+    source {
+      storage_source {
+        bucket = google_storage_bucket.function_bucket.name
+        object = google_storage_bucket_object.redirector_source.name
+      }
+    }
+  }
+
+  service_config {
+    max_instance_count    = 5
+    available_memory      = "256Mi"
+    available_cpu         = "0.333"
+    timeout_seconds       = 30
+    service_account_email = google_service_account.function_sa.email
+
+    environment_variables = {
+      GCP_PROJECT_ID              = var.project_id
+      BIGQUERY_DATASET_ID         = var.bigquery_dataset_id
+      PERSONALIZATION_HMAC_SECRET = google_secret_manager_secret.personalization_hmac_key.secret_id
+    }
+  }
+}
+
+# Allow unauthenticated public invocation — rating links are clicked by
+# email recipients who don't have GCP credentials. Token verification
+# inside the function is what gates writes.
+resource "google_cloud_run_v2_service_iam_member" "redirector_public" {
+  project  = google_cloudfunctions2_function.redirector.project
+  location = google_cloudfunctions2_function.redirector.location
+  name     = google_cloudfunctions2_function.redirector.name
+  role     = "roles/run.invoker"
+  member   = "allUsers"
 }

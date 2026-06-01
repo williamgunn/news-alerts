@@ -15,6 +15,7 @@ from google import genai
 from google.genai import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from blocked_domains import is_blocked_url
 from scripts.news_analytics import GEMINI_FLASH_MODEL, GEMINI_LOCATION
 
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
@@ -192,14 +193,22 @@ def ingest_profile_feeds(
 ) -> list[dict]:
     all_articles: list[dict] = []
     seen_urls: set[str] = set()
+    blocked_count = 0
 
     for feed_url in feed_urls:
         fetched = fetch_feed_articles(feed_url, since)
         for article in fetched:
             url = article.get("url", "")
-            if url and url not in seen_urls:
-                seen_urls.add(url)
-                all_articles.append(article)
+            if not url or url in seen_urls:
+                continue
+            if is_blocked_url(url):
+                blocked_count += 1
+                continue
+            seen_urls.add(url)
+            all_articles.append(article)
+
+    if blocked_count:
+        print(f"[feed_ingest] dropped {blocked_count} article(s) from blocked domains")
 
     # Deduplicate against article_log
     if all_articles:

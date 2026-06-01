@@ -1,6 +1,7 @@
-# Canonical blocklists for all GDELT pipelines.
-# Used by: function/main.py (spike detection), scripts/daily_report.py,
-#          scripts/news_analytics.py (battle cards).
+# Canonical blocklists for all news ingest pipelines.
+# Used by: function/main.py (GDELT spike detection — SQL filter at query time),
+#          scripts/feed_ingest.py (RSS/GNews ingest — Python filter at fetch time),
+#          scripts/daily_report.py, scripts/news_analytics.py (battle cards).
 
 BLOCKED_URLS = [
     "finance.yahoo.com",
@@ -53,3 +54,16 @@ def build_blocked_url_filter_sql():
         f"DocumentIdentifier NOT LIKE '%{d}%'" for d in BLOCKED_URLS
     )
     return f"AND {conditions}"
+
+
+def is_blocked_url(url: str) -> bool:
+    """Python equivalent of build_blocked_url_filter_sql's match.
+
+    Uses the same substring semantics as the SQL filter (`url LIKE '%X%'`),
+    so the GDELT and RSS ingest paths agree on what counts as blocked. Used
+    by ingest paths that don't go through BigQuery (e.g. scripts/feed_ingest.py)
+    to drop articles before they're written to article_log.
+    """
+    if not url:
+        return False
+    return any(pattern in url for pattern in BLOCKED_URLS)

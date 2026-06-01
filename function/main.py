@@ -53,7 +53,7 @@ PROJECT_ID = os.environ.get("GCP_PROJECT_ID")
 REGION = os.environ.get("GCP_REGION", "us-central1")
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 
-SPIKE_Z_THRESHOLD = 4.0
+SPIKE_Z_THRESHOLD = float(os.environ.get("Z_SCORE_THRESHOLD", "5.0"))
 SPIKE_MIN_VOLUME = 5
 SPIKE_COOLDOWN_HOURS = 3
 SPIKE_MIN_BASELINE_HOURS = 8  # require at least this many hourly data points in baseline
@@ -289,6 +289,8 @@ def main(cloud_event):
 
     if mode == "daily_report":
         _run_daily_report()
+    elif mode == "daily_digest":
+        _run_daily_digest()
     else:
         for profile in PROFILES:
             for keyword in profile.keywords:
@@ -493,6 +495,7 @@ def _save_articles(
         is_about_ai = classification.get("is_about_ai", True)
         primarily_about = classification.get("primarily_about")
         entities_mentioned = classification.get("entities_mentioned", [])
+        topic_bucket = classification.get("topic_bucket")
 
         # Drop keyword false positives (copilot=aviation, Gemini=horoscope, etc.)
         if not is_about_ai:
@@ -516,6 +519,7 @@ def _save_articles(
             "primarily_about": primarily_about,
             "entities_mentioned": entities_mentioned,
             "topic": profile.topic,
+            "topic_bucket": topic_bucket,
             "v2_tone": a.get("v2_tone"),
             "v2_persons": a.get("v2_persons"),
             "v2_organizations": a.get("v2_organizations"),
@@ -1058,6 +1062,25 @@ def _handle_spike(
 # ---------------------------------------------------------------------------
 # Daily Report Dispatch
 # ---------------------------------------------------------------------------
+
+def _run_daily_digest():
+    """Build and send the personalized daily digest to every active subscriber.
+
+    Triggered by the daily-digest-schedule Cloud Scheduler job each morning.
+    Reads REDIRECTOR_URI from the function environment (set in terraform from
+    the redirector function's URI output).
+    """
+    from scripts.build_daily_digest import run_for_all_subscribers
+    redirector_uri = os.environ.get("REDIRECTOR_URI")
+    if not redirector_uri:
+        print("ERROR: REDIRECTOR_URI not set; cannot send daily digest.")
+        return
+    run_for_all_subscribers(
+        bq=bq_client,
+        redirector_uri=redirector_uri,
+        dry_run=False,
+    )
+
 
 def _run_daily_report():
     """Run the daily report for every profile."""

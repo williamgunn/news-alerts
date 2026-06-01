@@ -44,3 +44,14 @@ service-account*.json
 # OS
 .DS_Store
 Thumbs.db
+
+# Local data & private exports (PII / personal — not for the public repo).
+# Tracked reference data (deduplicated_domains.csv, top_50_worldwide.csv) is
+# committed and unaffected by these patterns.
+media_contacts_*.csv
+new_media_contacts.csv
+site_contacts.csv
+ai_feeds.csv
+trial_*.csv
+*.opml
+*.png

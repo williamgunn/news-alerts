@@ -3,8 +3,8 @@
 Provides:
 - Singleton client accessors for Secret Manager, Exa, and Gemini.
 - fetch_exa_texts: batched article-text retrieval from Exa.
-- classify_articles: batched Gemini classification (is_about_ai +
-  optional primarily_about / entities_mentioned).
+- classify_articles: batched Gemini classification (is_about_ai,
+  topic_bucket, and optional primarily_about / entities_mentioned).
 
 Used by both function/main.py (15-min ingest pipeline) and
 scripts/news_rss_compare.py (the GNews trial harness).
@@ -114,6 +114,60 @@ def fetch_exa_texts(articles: list[dict]) -> dict[str, str]:
 
 CLASSIFY_CHUNK_SIZE = 30
 
+# Vertex AI embedding model used by the centroid scorer. 768-dim; well-suited
+# to short English news titles. gemini-embedding-001 would be the upgrade path
+# but currently has tighter per-project quota.
+EMBED_MODEL = "text-embedding-005"
+EMBED_DIM = 768
+EMBED_CHUNK_SIZE = 100
+EMBED_MODEL_ID = f"{EMBED_MODEL}@{EMBED_DIM}"
+
+
+def embed_texts(
+    texts: list[str],
+    *,
+    task_type: str = "SEMANTIC_SIMILARITY",
+    gemini_client: genai.Client | None = None,
+) -> list[list[float]]:
+    """Embed a list of texts via Vertex AI; preserves input order.
+
+    Chunks at EMBED_CHUNK_SIZE to stay under per-request quota. Raises on
+    API errors so callers can decide retry policy (the digest pipeline
+    treats a missing embedding as "skip this candidate" rather than fail).
+    """
+    if not texts:
+        return []
+    if gemini_client is None:
+        gemini_client = get_gemini_client()
+    out: list[list[float]] = []
+    for i in range(0, len(texts), EMBED_CHUNK_SIZE):
+        chunk = texts[i:i + EMBED_CHUNK_SIZE]
+        response = gemini_client.models.embed_content(
+            model=EMBED_MODEL,
+            contents=chunk,
+            config=types.EmbedContentConfig(task_type=task_type),
+        )
+        out.extend(e.values for e in response.embeddings)
+    return out
+
+# Topic taxonomy used for stratified sampling (onboarding survey),
+# coverage-based explore slots, and per-user preference modeling.
+TOPIC_BUCKETS: dict[str, str] = {
+    "policy": "laws, regulation, government action, geopolitics, antitrust",
+    "product": "model releases, feature launches, product updates",
+    "research": "papers, benchmarks, scientific findings",
+    "business": "funding, deals, partnerships, earnings, executive moves",
+    "safety": "alignment, AI risk, misuse, ethics",
+    "hardware": "chips, datacenters, compute infrastructure",
+    "applications": "specific industry use cases (healthcare, education, creative, etc.)",
+    "social": "cultural impact, public discourse, labor/jobs",
+}
+
+
+def _topic_bucket_block() -> str:
+    lines = [f'  - "{name}": {desc}' for name, desc in TOPIC_BUCKETS.items()]
+    return "\n".join(lines)
+
 
 def _build_classification_prompt(
     chunk: list[dict],
@@ -127,6 +181,7 @@ def _build_classification_prompt(
         snippet = ((a.get("title") or "") + " " + text)[:800].strip()
         items.append(f"{i + 1}. {snippet}")
 
+    bucket_block = _topic_bucket_block()
     has_entities = bool(entities)
     if has_entities:
         entity_names = list(entities.keys())
@@ -146,22 +201,31 @@ def _build_classification_prompt(
             "2. primarily_about: the ONE entity this article is primarily about, "
             f"or null if not primarily about any listed entity. Must be one of: {entity_names}\n"
             "3. entities_mentioned: list of entities mentioned (even briefly). "
-            f"Each must be one of: {entity_names}\n\n"
+            f"Each must be one of: {entity_names}\n"
+            "4. topic_bucket: the ONE category that best describes this story. "
+            "Must be one of:\n"
+            f"{bucket_block}\n"
+            "Return null if none clearly fit.\n\n"
             "Return a JSON array, one entry per article:\n"
-            '[{"index": 1, "is_about_ai": true, "primarily_about": "OpenAI", "entities_mentioned": ["OpenAI", "Anthropic"]}, '
-            '{"index": 2, "is_about_ai": false, "primarily_about": null, "entities_mentioned": []}, ...]\n\n'
+            '[{"index": 1, "is_about_ai": true, "primarily_about": "OpenAI", "entities_mentioned": ["OpenAI", "Anthropic"], "topic_bucket": "product"}, '
+            '{"index": 2, "is_about_ai": false, "primarily_about": null, "entities_mentioned": [], "topic_bucket": null}, ...]\n\n'
             "Articles:\n" + "\n".join(items)
         )
     return (
         "You are classifying news articles for an AI monitoring system.\n\n"
         "For each article determine:\n"
-        "is_about_ai: true if this article is genuinely about artificial "
+        "1. is_about_ai: true if this article is genuinely about artificial "
         "intelligence, ML, or AI products/policy. False if it merely contains "
         "an AI-related word in a different context (e.g. 'copilot' meaning "
         "aviation co-pilot, 'Gemini' meaning the horoscope or NASA mission, "
-        "'Claude' meaning a person's name unrelated to AI).\n\n"
+        "'Claude' meaning a person's name unrelated to AI).\n"
+        "2. topic_bucket: the ONE category that best describes this story. "
+        "Must be one of:\n"
+        f"{bucket_block}\n"
+        "Return null if none clearly fit.\n\n"
         "Return a JSON array, one entry per article:\n"
-        '[{"index": 1, "is_about_ai": true}, {"index": 2, "is_about_ai": false}, ...]\n\n'
+        '[{"index": 1, "is_about_ai": true, "topic_bucket": "policy"}, '
+        '{"index": 2, "is_about_ai": false, "topic_bucket": null}, ...]\n\n'
         "Articles:\n" + "\n".join(items)
     )
 
@@ -174,11 +238,13 @@ def classify_articles(
 ) -> dict[str, dict]:
     """Classify each article using Gemini.
 
-    Always asks is_about_ai (genuine AI topic, not a false keyword match).
+    Always asks is_about_ai (genuine AI topic, not a false keyword match)
+    and topic_bucket (one of TOPIC_BUCKETS, or None if nothing fits).
     When entities are provided, also asks primarily_about and entities_mentioned.
 
     Returns:
-        {url: {"is_about_ai": bool, "primarily_about": str|None, "entities_mentioned": [str]}}
+        {url: {"is_about_ai": bool, "primarily_about": str|None,
+               "entities_mentioned": [str], "topic_bucket": str|None}}
 
     Runs synchronously. Caller is responsible for thread/timeout wrapping.
     """
@@ -221,10 +287,14 @@ def classify_articles(
                         e for e in item.get("entities_mentioned", [])
                         if e in entity_names
                     ]
+                    topic_bucket = item.get("topic_bucket")
+                    if topic_bucket not in TOPIC_BUCKETS:
+                        topic_bucket = None
                     result[url] = {
                         "is_about_ai": is_about_ai,
                         "primarily_about": primarily_about,
                         "entities_mentioned": entities_mentioned,
+                        "topic_bucket": topic_bucket,
                     }
         except Exception as exc:
             print(f"Entity classification error for chunk (non-fatal): {exc}")
