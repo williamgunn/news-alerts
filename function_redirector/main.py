@@ -22,16 +22,17 @@ from google.cloud import bigquery, secretmanager
 # Make scripts/personalization importable; the deploy script copies the
 # scripts/ tree into the function source bundle.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from scripts.personalization import verify_token  # noqa: E402
+from scripts.personalization import (  # noqa: E402
+    RATING_EMOJI,
+    RATING_VALUES,
+    verify_token,
+)
 
 PROJECT_ID = os.environ["GCP_PROJECT_ID"]
 DATASET_ID = os.environ.get("BIGQUERY_DATASET_ID", "news_alerts")
 HMAC_SECRET_NAME = os.environ.get(
     "PERSONALIZATION_HMAC_SECRET", "personalization_hmac_key"
 )
-
-VALID_RATINGS = {"positive", "neutral", "negative"}
-EMOJI = {"positive": "👍", "neutral": "😐", "negative": "👎"}
 
 # Lightweight domain validity check for the a=domain action. Designed to
 # reject garbage (empty strings, URLs, spaces) without trying to be a full
@@ -98,7 +99,7 @@ def main(request):
 
 
 def _handle_rate(user_id: str, story_id: str, digest_id: str, value: str):
-    if value not in VALID_RATINGS:
+    if value not in RATING_VALUES:
         return _plain("invalid rating value", 400)
 
     table_ref = f"{PROJECT_ID}.{DATASET_ID}.ratings"
@@ -168,7 +169,7 @@ def _domain_thanks_page(domain: str) -> str:
 
 
 def _thanks_page(rating: str) -> str:
-    emoji = html.escape(EMOJI.get(rating, rating))
+    emoji = html.escape(RATING_EMOJI.get(rating, rating))
     return f"""<!doctype html>
 <html lang="en">
 <head>

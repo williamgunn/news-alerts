@@ -17,29 +17,23 @@ import sys
 from pathlib import Path
 from urllib.parse import urlencode
 
-from google.cloud import bigquery, secretmanager
+from google.cloud import bigquery
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from blocked_domains import build_blocked_url_filter_sql  # noqa: E402
 from scripts import postmark as postmark_module  # noqa: E402
-from scripts.article_classifier import TOPIC_BUCKETS  # noqa: E402
-from scripts.personalization import make_token, story_id_for_url  # noqa: E402
+from scripts.article_classifier import TOPIC_BUCKETS, get_secret  # noqa: E402,F401
+from scripts.personalization import (  # noqa: E402
+    RATING_VALUES,
+    make_token,
+    story_id_for_url,
+)
 
 PROJECT_ID = os.environ.get("GCP_PROJECT_ID", "news-alerts-486922")
 DATASET = "news_alerts"
 HMAC_SECRET_NAME = "personalization_hmac_key"
 POSTMARK_FROM_SECRET = "postmark_from_address"
-RATING_VALUES = ("positive", "neutral", "negative")
-EMOJI = {"positive": "👍", "neutral": "😐", "negative": "👎"}
 TRANCO_RANK_CUTOFF = 100_000  # quality filter — established sources only
-
-
-def get_secret(secret_id: str) -> str:
-    client = secretmanager.SecretManagerServiceClient()
-    name = f"projects/{PROJECT_ID}/secrets/{secret_id}/versions/latest"
-    return client.access_secret_version(
-        request={"name": name}
-    ).payload.data.decode("UTF-8")
 
 
 def eligible_articles_cte(interval_sql: str) -> str:

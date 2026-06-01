@@ -31,6 +31,12 @@ _STORY_ID_HEX_LEN = 12
 # state-level adversary. Full SHA-256 is overkill for link tokens.
 _TOKEN_HEX_LEN = 24
 
+# Rating vocabulary shared by the digest sender (builds the links) and the
+# redirector (validates them). The two sides MUST agree on these values, so
+# they live in the one module both already import.
+RATING_VALUES = ("positive", "neutral", "negative")
+RATING_EMOJI = {"positive": "👍", "neutral": "😐", "negative": "👎"}
+
 
 def story_id_for_url(url: str) -> str:
     return hashlib.sha256(url.encode("utf-8")).hexdigest()[:_STORY_ID_HEX_LEN]
