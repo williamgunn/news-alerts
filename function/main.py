@@ -39,9 +39,9 @@ from scripts.article_classifier import (
 )
 from scripts.news_analytics import (
     batch_translate_titles,
+    build_tranco_rank_sql,
     CURATED_DOMAIN_RANKS,
-    GEMINI_PRO_MODEL,
-    GEMINI_FLASH_MODEL,
+    GEMINI_NARRATIVE_MODEL,
     GEMINI_LOCATION,
 )
 from scripts.postmark import send_email as postmark_send_email
@@ -61,6 +61,10 @@ SPIKE_MIN_BASELINE_HOURS = 8  # require at least this many hourly data points in
 ARTICLE_LOG_TABLE = "article_log"
 SPIKE_LOG_TABLE = "spike_log"
 TRANCO_TABLE = "tranco_top1m"
+# Ingest gate: only keep articles whose (registered) domain ranks at or above
+# this Tranco position. Tightened from 5000 to focus on the most authoritative
+# sources ("Tier 1"), matching the daily report's share-of-voice tiering.
+TRANCO_RANK_CUTOFF = 1000
 
 # Keyword regex for GDELT article matching (shared across all profiles).
 # Wrapped in (?i) at the SQL call site so the brand/term alternatives below
@@ -171,16 +175,12 @@ WITH gdelt_raw AS (
 ),
 with_rank AS (
   SELECT g.*,
-    COALESCE(t1.rank, t2.rank) AS tranco_rank
+    {tranco_rank_expr}
   FROM gdelt_raw g
-  LEFT JOIN `{project}.{dataset}.{tranco_table}` t1
-    ON t1.domain = g.domain
-  LEFT JOIN `{project}.{dataset}.{tranco_table}` t2
-    ON t2.domain = REGEXP_EXTRACT(g.domain, r'[^.]+\\\\.[^.]+$')
-    AND t1.rank IS NULL
+        {tranco_joins}
 )
 SELECT * FROM with_rank
-WHERE tranco_rank IS NOT NULL AND tranco_rank <= 5000
+WHERE tranco_rank IS NOT NULL AND tranco_rank <= {rank_cutoff}
 ORDER BY DATE DESC
 """
 
@@ -292,9 +292,8 @@ def main(cloud_event):
     elif mode == "daily_digest":
         _run_daily_digest()
     else:
+        ingest_all_profiles(PROFILES)
         for profile in PROFILES:
-            for keyword in profile.keywords:
-                ingest_articles(keyword, profile)
             check_spike(profile)
 
 
@@ -311,55 +310,117 @@ def _parse_srclc(translation_info: str | None) -> str | None:
     return m.group(1) if m else None
 
 
-def ingest_articles(keyword: str, profile: ProfileConfig):
-    """Query GDELT for the last 15 min, filter to curated domains,
-    translate titles, fetch Exa text, classify entities, and store in article_log."""
+def _run_with_timeout(fn, timeout: int, label: str):
+    """Run fn() in a worker thread with a timeout. Returns fn()'s result, or
+    None on timeout/error — every ingest side-task is non-fatal, so the run
+    continues with whatever did complete."""
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        return ex.submit(fn).result(timeout=timeout)
+    except concurrent.futures.TimeoutError:
+        print(f"{label} timed out after {timeout}s (non-fatal)")
+        return None
+    except Exception as exc:
+        print(f"{label} error (non-fatal): {exc}")
+        return None
+    finally:
+        ex.shutdown(wait=False)
+
+
+def _keyword_regex(keyword: str) -> str:
+    """GDELT match regex for one keyword. The broad 'artificial intelligence'
+    keyword expands to the full AI brand/term alternation; specific org/topic
+    keywords match literally."""
+    return AI_KEYWORD_REGEX if keyword == "artificial intelligence" else re.escape(keyword)
+
+
+def _ingest_signature(profile: ProfileConfig) -> tuple:
+    """Profiles sharing a keyword set AND a title-block list can share a single
+    GDELT scan + Exa fetch + Gemini classification pass."""
+    return (
+        tuple(sorted(set(profile.keywords))),
+        tuple(sorted(profile.blocked_title_keywords)),
+    )
+
+
+def _project_classification(shared: dict[str, dict], profile: ProfileConfig) -> dict[str, dict]:
+    """Restrict a shared (combined-entity) classification to one profile's
+    entity set. is_about_ai and topic_bucket are profile-independent; the
+    primarily_about / entities_mentioned fields are sliced to this profile's
+    entities (and primarily_about is dropped when it names another profile's
+    entity)."""
+    entity_names = set(profile.entities)
+    out: dict[str, dict] = {}
+    for url, c in shared.items():
+        primary = c.get("primarily_about")
+        if primary not in entity_names:
+            primary = None
+        out[url] = {
+            "is_about_ai": c.get("is_about_ai", True),
+            "primarily_about": primary,
+            "entities_mentioned": [e for e in c.get("entities_mentioned", []) if e in entity_names],
+            "topic_bucket": c.get("topic_bucket"),
+        }
+    return out
+
+
+def ingest_all_profiles(profiles: list[ProfileConfig]):
+    """Ingest every profile with the minimum shared work.
+
+    Profiles that ingest the same GDELT firehose (same keywords + title filter)
+    are grouped so the expensive scan, Exa text fetch, and Gemini classification
+    run ONCE per group rather than once per profile. Today all profiles share the
+    'artificial intelligence' firehose, so this collapses 3 GDELT scans / 3 Exa
+    fetches / 6 Gemini calls per tick down to 1 / 1 / 1. Only the per-profile
+    storage and media-contacts fan-out differ."""
+    groups: dict[tuple, list[ProfileConfig]] = {}
+    for p in profiles:
+        groups.setdefault(_ingest_signature(p), []).append(p)
+    for group in groups.values():
+        _ingest_group(group)
+
+
+def _ingest_group(profiles: list[ProfileConfig]):
+    """Run one shared GDELT scan + Exa fetch + classification for a group of
+    profiles that share keywords and title filters, then fan out storage and
+    media-contacts per profile."""
+    rep = profiles[0]  # keywords + blocked_title_keywords are identical within a group
+    group_names = "+".join(p.name for p in profiles)
+
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     window_start = now_utc - datetime.timedelta(minutes=15)
-
     partition_date = window_start.strftime("%Y-%m-%d")
     window_start_int = int(window_start.strftime("%Y%m%d%H%M%S"))
     window_end_int = int(now_utc.strftime("%Y%m%d%H%M%S"))
 
-    domain_filter = build_blocked_url_filter_sql()
-    title_filter = build_blocked_title_filter_sql(profile.blocked_title_keywords)
-
-    # For the broad "artificial intelligence" keyword, use the full AI regex + theme
-    # check. For specific org/topic keywords, search for the keyword literally so
-    # GDELT returns articles that mention the org by name in the title or URL.
-    if keyword == "artificial intelligence":
-        gdelt_keyword_regex = AI_KEYWORD_REGEX
-    else:
-        gdelt_keyword_regex = re.escape(keyword)
-    theme_clause = ""
-
+    keyword_regex = "|".join(dict.fromkeys(_keyword_regex(kw) for kw in rep.keywords))
+    tranco_rank_expr, tranco_joins = build_tranco_rank_sql(
+        "g", f"{PROJECT_ID}.{DATASET_ID}.{TRANCO_TABLE}"
+    )
     gdelt_sql = GDELT_INGEST_QUERY.format(
         partition_date=partition_date,
         window_start_int=window_start_int,
         window_end_int=window_end_int,
-        keyword_regex=gdelt_keyword_regex,
-        theme_clause=theme_clause,
-        domain_filter=domain_filter,
-        title_filter=title_filter,
-        project=PROJECT_ID,
-        dataset=DATASET_ID,
-        tranco_table=TRANCO_TABLE,
+        keyword_regex=keyword_regex,
+        theme_clause="",
+        domain_filter=build_blocked_url_filter_sql(),
+        title_filter=build_blocked_title_filter_sql(rep.blocked_title_keywords),
+        tranco_rank_expr=tranco_rank_expr,
+        tranco_joins=tranco_joins,
+        rank_cutoff=TRANCO_RANK_CUTOFF,
     )
 
     all_articles = []
     for row in bq_client.query(gdelt_sql).result():
-        date_str = str(row.DATE)
-        published_at = datetime.datetime.strptime(date_str, "%Y%m%d%H%M%S").replace(
+        published_at = datetime.datetime.strptime(str(row.DATE), "%Y%m%d%H%M%S").replace(
             tzinfo=datetime.timezone.utc
         )
-        srclc = _parse_srclc(row.TranslationInfo)
-
         all_articles.append({
             "published_at": published_at.isoformat(),
             "title": row.title,
             "url": row.url,
             "domain": row.domain,
-            "srclc": srclc,
+            "srclc": _parse_srclc(row.TranslationInfo),
             "v2_tone": row.V2Tone,
             "v2_persons": row.V2Persons,
             "v2_organizations": row.V2Organizations,
@@ -368,82 +429,71 @@ def ingest_articles(keyword: str, profile: ProfileConfig):
         })
 
     if not all_articles:
-        print(f"[{profile.name}/{keyword}] No curated-domain articles in last 15 min")
+        print(f"[{group_names}] No curated-domain articles in last 15 min")
         return
 
-    # Dedup against existing article_log for this profile
-    existing_urls = _get_existing_urls(profile)
-    new_articles = [a for a in all_articles if a["url"] not in existing_urls]
-
+    # Per-profile dedup; an article is processed if it is new for at least one
+    # profile in the group. Fetched once and reused for the fan-out below.
+    existing_by_profile = {p.name: _get_existing_urls(p) for p in profiles}
+    new_articles = [
+        a for a in all_articles
+        if any(a["url"] not in existing_by_profile[p.name] for p in profiles)
+    ]
     if not new_articles:
-        print(f"[{profile.name}/{keyword}] {len(all_articles)} articles found, all already logged")
+        print(f"[{group_names}] {len(all_articles)} articles found, all already logged")
         return
+    print(f"[{group_names}] {len(new_articles)} new curated articles to ingest (shared scan)")
 
-    print(f"[{profile.name}/{keyword}] {len(new_articles)} new curated articles to ingest")
-
-    # Translate non-English titles
+    # Translate non-English titles once for the whole group.
     non_english = [a for a in new_articles if a["srclc"] is not None and a.get("title")]
     if non_english:
         gemini_client = get_gemini_client()
         raw_titles = [a["title"] for a in non_english]
-        _translate_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        try:
-            _translate_future = _translate_exec.submit(batch_translate_titles, gemini_client, raw_titles)
-            translated = _translate_future.result(timeout=60)
+        translated = _run_with_timeout(
+            lambda: batch_translate_titles(gemini_client, raw_titles), 60, "Translation"
+        )
+        if translated is not None:
             for a, t in zip(non_english, translated):
                 a["title"] = t
-        except concurrent.futures.TimeoutError:
-            print("Translation timeout after 60s (non-fatal), keeping original titles")
-        except Exception as exc:
-            print(f"Translation error (non-fatal): {exc}")
-        finally:
-            _translate_exec.shutdown(wait=False)
 
-    # Fetch full text from Exa
+    # Fetch full text from Exa once.
     exa_texts = fetch_exa_texts(new_articles)
 
-    # Classify articles: always checks is_about_ai; entity profiles also get
-    # primarily_about and entities_mentioned.
-    entity_classifications: dict[str, dict] = {}
-    _classify_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    try:
-        _classify_future = _classify_exec.submit(
-            classify_articles, new_articles, exa_texts, profile.entities, get_gemini_client()
-        )
-        entity_classifications = _classify_future.result(timeout=120)
-        ai_count = sum(1 for v in entity_classifications.values() if v.get("is_about_ai", True))
-        entity_count = sum(1 for v in entity_classifications.values() if v.get("primarily_about"))
-        if profile.entities:
-            print(f"[{profile.name}/{keyword}] Classification: {ai_count}/{len(new_articles)} about AI, {entity_count} entity matches")
-        else:
-            print(f"[{profile.name}/{keyword}] Classification: {ai_count}/{len(new_articles)} about AI")
-    except concurrent.futures.TimeoutError:
-        print(f"[{profile.name}/{keyword}] Classification timed out (non-fatal)")
-    except Exception as exc:
-        print(f"[{profile.name}/{keyword}] Classification error (non-fatal): {exc}")
-    finally:
-        _classify_exec.shutdown(wait=False)
+    # One Gemini pass for the whole group: is_about_ai + topic_bucket +
+    # entities (combined across the group) + byline. Classifying against the
+    # union of entities lets each profile slice out its own matches afterward.
+    combined_entities: dict[str, list[str]] = {}
+    for p in profiles:
+        combined_entities.update(p.entities)
+    shared = _run_with_timeout(
+        lambda: classify_articles(
+            new_articles, exa_texts, combined_entities or None,
+            get_gemini_client(), extract_bylines=True,
+        ),
+        120, "Classification",
+    ) or {}
+    ai_count = sum(1 for v in shared.values() if v.get("is_about_ai", True))
+    byline_count = sum(1 for v in shared.values() if v.get("author_name"))
+    print(f"[{group_names}] Classification: {ai_count}/{len(new_articles)} about AI, "
+          f"{byline_count} bylines")
 
-    # Store to article_log
-    _save_articles(keyword, profile, new_articles, exa_texts, entity_classifications)
+    # Fan out: store + media-contacts per profile.
+    for p in profiles:
+        existing = existing_by_profile[p.name]
+        profile_new = [a for a in new_articles if a["url"] not in existing]
+        if not profile_new:
+            continue
+        keyword = p.keywords[0] if p.keywords else ""
+        _save_articles(keyword, p, profile_new, exa_texts, _project_classification(shared, p))
 
-    # Extract bylines and upsert to media_contacts
-    _byline_exec = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-    try:
-        _byline_future = _byline_exec.submit(
-            _extract_bylines, new_articles, exa_texts, get_gemini_client()
-        )
-        bylines = _byline_future.result(timeout=60)
-        found = sum(1 for v in bylines.values() if v.get("author_name"))
-        print(f"[{profile.name}/{keyword}] Byline extraction: {found}/{len(new_articles)} articles with author")
+        profile_urls = {a["url"] for a in profile_new}
+        bylines = {
+            url: {"author_name": c["author_name"], "publication": c.get("publication")}
+            for url, c in shared.items()
+            if c.get("author_name") and url in profile_urls
+        }
         if bylines:
-            _upsert_media_contacts(profile.name, now_utc, new_articles, bylines)
-    except concurrent.futures.TimeoutError:
-        print(f"[{profile.name}/{keyword}] Byline extraction timed out (non-fatal)")
-    except Exception as exc:
-        print(f"[{profile.name}/{keyword}] Byline extraction error (non-fatal): {exc}")
-    finally:
-        _byline_exec.shutdown(wait=False)
+            _upsert_media_contacts(p.name, now_utc, profile_new, bylines)
 
 
 def _get_existing_urls(profile: ProfileConfig) -> set[str]:
@@ -539,72 +589,10 @@ def _save_articles(
 
 
 # ---------------------------------------------------------------------------
-# Byline extraction & media contacts
+# Media contacts
 # ---------------------------------------------------------------------------
-
-def _extract_bylines(
-    articles: list[dict],
-    exa_texts: dict[str, str],
-    gemini_client,
-) -> dict[str, dict]:
-    """Extract author name and publication from article text using Gemini.
-
-    Returns {url: {"author_name": str|None, "publication": str|None}}
-    Only includes entries where author_name was found.
-    """
-    if not articles:
-        return {}
-
-    result: dict[str, dict] = {}
-    CHUNK_SIZE = 30
-
-    for chunk_start in range(0, len(articles), CHUNK_SIZE):
-        chunk = articles[chunk_start:chunk_start + CHUNK_SIZE]
-        items = []
-        for i, a in enumerate(chunk):
-            text = exa_texts.get(a["url"], "")
-            snippet = ((a.get("title") or "") + " " + text)[:1200].strip()
-            items.append(f"{i + 1}. TITLE: {a.get('title', '')}\nSOURCE: {a.get('domain', '')}\nTEXT:\n{snippet}")
-
-        prompt = (
-            "Extract byline information from each article.\n\n"
-            "For each article return:\n"
-            "- author_name: full name of the byline author, or null if not found\n"
-            "- publication: the publication name (e.g. 'The Verge', 'Reuters'), or null\n\n"
-            "Only extract named human authors. Ignore wire service bylines like 'AP', "
-            "'Reuters', 'The Canadian Press', 'Staff', 'Editorial Team', etc.\n\n"
-            "Return a JSON array, one object per article:\n"
-            '[{"index": 1, "author_name": "Jane Smith", "publication": "The Verge"}, '
-            '{"index": 2, "author_name": null, "publication": "Reuters"}, ...]\n\n'
-            "Articles:\n\n" + "\n\n---\n\n".join(items)
-        )
-
-        try:
-            response = gemini_client.models.generate_content(
-                model=GEMINI_FLASH_MODEL,
-                contents=prompt,
-                config=types.GenerateContentConfig(
-                    max_output_tokens=2048,
-                    temperature=0.0,
-                    response_mime_type="application/json",
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                ),
-            )
-            for item in json.loads(response.text):
-                idx = item.get("index", 0) - 1
-                if 0 <= idx < len(chunk):
-                    author_name = item.get("author_name")
-                    if author_name:
-                        url = chunk[idx]["url"]
-                        result[url] = {
-                            "author_name": author_name,
-                            "publication": item.get("publication"),
-                        }
-        except Exception as exc:
-            print(f"Byline extraction error for chunk at {chunk_start} (non-fatal): {exc}")
-
-    return result
-
+# Byline extraction is folded into classify_articles(extract_bylines=True) so
+# it rides along on the same Gemini pass as is_about_ai / topic_bucket.
 
 MEDIA_CONTACTS_MERGE = """
 MERGE `{project}.{dataset}.media_contacts_{profile}` AS T
@@ -908,7 +896,7 @@ def _handle_spike(
     try:
         client = get_gemini_client()
         response = client.models.generate_content(
-            model=GEMINI_PRO_MODEL,
+            model=GEMINI_NARRATIVE_MODEL,
             contents=user_prompt,
             config=types.GenerateContentConfig(
                 system_instruction=system_instruction,

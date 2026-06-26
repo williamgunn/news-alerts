@@ -15,10 +15,10 @@ from google import genai
 from google.genai import types
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from scripts.news_analytics import GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL, GEMINI_LOCATION
+from scripts.news_analytics import GEMINI_NARRATIVE_MODEL, GEMINI_FLASH_MODEL, GEMINI_LOCATION
 
 KEYWORD = "artificial intelligence"
-MODELS = [GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL]
+MODELS = [GEMINI_NARRATIVE_MODEL, GEMINI_FLASH_MODEL]
 
 # Clients are constructed lazily inside main() so importing this module has no
 # side effects (pytest collects the file but finds no test_* functions).

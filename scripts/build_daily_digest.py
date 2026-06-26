@@ -65,10 +65,13 @@ from scripts.digest_common import (  # noqa: E402
 
 # --- Tunable knobs --------------------------------------------------------
 
-EXPLOIT_SLOTS = 8                # max stories scored above threshold
-EXPLORE_SLOTS = 2                # always-2 coverage-based exploration slots
+EXPLOIT_SLOTS = 9                # max stories scored above threshold
+EXPLORE_SLOTS = 1                # coverage-based exploration slots (now mostly
+                                 # random fallback — every bucket is well-covered,
+                                 # so keep just one for serendipity / taste drift)
 EXPLOIT_THRESHOLD = 0.0          # final_score must be > this for exploits
-MAX_EXPLOIT_PER_BUCKET = 2       # diversity cap: at most N exploit picks from any one bucket
+MAX_EXPLOIT_PER_BUCKET = 3       # diversity cap: at most N exploit picks from any one bucket
+                                 # (raised from 2 so strongly-liked buckets can surface more)
 LOW_COVERAGE_N = 5               # bucket counts as "low coverage" if user has < N ratings
 CANDIDATE_HOURS = 48             # how far back to pull fresh candidates
 SMOOTHING_PRIOR = 5              # Bayesian prior strength: pulls per-domain scores toward 0

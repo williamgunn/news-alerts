@@ -113,6 +113,10 @@ def fetch_exa_texts(articles: list[dict]) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 CLASSIFY_CHUNK_SIZE = 30
+# When an ingest window produces multiple chunks, classify them concurrently so
+# the per-chunk Gemini latency overlaps instead of summing (bounded to respect
+# Vertex per-project quota).
+CLASSIFY_MAX_WORKERS = 4
 
 # Vertex AI embedding model used by the centroid scorer. 768-dim; well-suited
 # to short English news titles. gemini-embedding-001 would be the upgrade path
@@ -173,60 +177,83 @@ def _build_classification_prompt(
     chunk: list[dict],
     exa_texts: dict[str, str],
     entities: dict[str, list[str]],
+    extract_bylines: bool = False,
 ) -> str:
-    """Build the Gemini prompt for one chunk of articles."""
+    """Build the Gemini prompt for one chunk of articles.
+
+    When `extract_bylines` is set, the model is also asked for author_name and
+    publication so byline extraction can ride along on the same call instead of
+    a second pass over the same article text. Byline mode also uses a longer
+    snippet, since author lines often sit deeper in the body.
+    """
+    snippet_len = 1200 if extract_bylines else 800
     items = []
     for i, a in enumerate(chunk):
         text = exa_texts.get(a["url"], "")
-        snippet = ((a.get("title") or "") + " " + text)[:800].strip()
+        snippet = ((a.get("title") or "") + " " + text)[:snippet_len].strip()
         items.append(f"{i + 1}. {snippet}")
 
     bucket_block = _topic_bucket_block()
     has_entities = bool(entities)
+    entity_names = list(entities.keys()) if has_entities else []
+
+    fields = [
+        "is_about_ai: true if this article is genuinely about artificial "
+        "intelligence, ML, or AI products/policy. False if it merely contains "
+        "an AI-related word in a different context (e.g. 'copilot' meaning "
+        "aviation co-pilot, 'Gemini' meaning the horoscope or NASA mission, "
+        "'Claude' meaning a person's name unrelated to AI).",
+    ]
     if has_entities:
-        entity_names = list(entities.keys())
+        fields.append(
+            "primarily_about: the ONE entity this article is primarily about, "
+            f"or null if not primarily about any listed entity. Must be one of: {entity_names}"
+        )
+        fields.append(
+            "entities_mentioned: list of entities mentioned (even briefly). "
+            f"Each must be one of: {entity_names}"
+        )
+    fields.append(
+        "topic_bucket: the ONE category that best describes this story. "
+        f"Must be one of:\n{bucket_block}\nReturn null if none clearly fit."
+    )
+    if extract_bylines:
+        fields.append(
+            "author_name: full name of the byline author, or null if not found. "
+            "Only named human authors; ignore wire-service bylines like 'AP', "
+            "'Reuters', 'The Canadian Press', 'Staff', 'Editorial Team'."
+        )
+        fields.append(
+            "publication: the publication name (e.g. 'The Verge', 'Reuters'), or null."
+        )
+
+    numbered_fields = "\n".join(f"{i + 1}. {f}" for i, f in enumerate(fields))
+
+    example: dict = {"index": 1, "is_about_ai": True}
+    if has_entities:
+        example["primarily_about"] = "OpenAI"
+        example["entities_mentioned"] = ["OpenAI", "Anthropic"]
+    example["topic_bucket"] = "product"
+    if extract_bylines:
+        example["author_name"] = "Jane Smith"
+        example["publication"] = "The Verge"
+
+    header = "You are classifying news articles for an AI monitoring system.\n\n"
+    if has_entities:
         entity_descriptions = "\n".join(
             f"- {name} (also referred to as: {', '.join(terms)})"
             for name, terms in entities.items()
         )
-        return (
-            "You are classifying news articles for an AI monitoring system.\n\n"
-            f"Entities to track:\n{entity_descriptions}\n\n"
-            "For each article determine:\n"
-            "1. is_about_ai: true if this article is genuinely about artificial "
-            "intelligence, ML, or AI products/policy. False if it merely contains "
-            "an AI-related word in a different context (e.g. 'copilot' meaning "
-            "aviation co-pilot, 'Gemini' meaning the horoscope or NASA mission, "
-            "'Claude' meaning a person's name unrelated to AI).\n"
-            "2. primarily_about: the ONE entity this article is primarily about, "
-            f"or null if not primarily about any listed entity. Must be one of: {entity_names}\n"
-            "3. entities_mentioned: list of entities mentioned (even briefly). "
-            f"Each must be one of: {entity_names}\n"
-            "4. topic_bucket: the ONE category that best describes this story. "
-            "Must be one of:\n"
-            f"{bucket_block}\n"
-            "Return null if none clearly fit.\n\n"
-            "Return a JSON array, one entry per article:\n"
-            '[{"index": 1, "is_about_ai": true, "primarily_about": "OpenAI", "entities_mentioned": ["OpenAI", "Anthropic"], "topic_bucket": "product"}, '
-            '{"index": 2, "is_about_ai": false, "primarily_about": null, "entities_mentioned": [], "topic_bucket": null}, ...]\n\n'
-            "Articles:\n" + "\n".join(items)
-        )
+        header += f"Entities to track:\n{entity_descriptions}\n\n"
+
     return (
-        "You are classifying news articles for an AI monitoring system.\n\n"
-        "For each article determine:\n"
-        "1. is_about_ai: true if this article is genuinely about artificial "
-        "intelligence, ML, or AI products/policy. False if it merely contains "
-        "an AI-related word in a different context (e.g. 'copilot' meaning "
-        "aviation co-pilot, 'Gemini' meaning the horoscope or NASA mission, "
-        "'Claude' meaning a person's name unrelated to AI).\n"
-        "2. topic_bucket: the ONE category that best describes this story. "
-        "Must be one of:\n"
-        f"{bucket_block}\n"
-        "Return null if none clearly fit.\n\n"
-        "Return a JSON array, one entry per article:\n"
-        '[{"index": 1, "is_about_ai": true, "topic_bucket": "policy"}, '
-        '{"index": 2, "is_about_ai": false, "topic_bucket": null}, ...]\n\n'
-        "Articles:\n" + "\n".join(items)
+        header
+        + "For each article determine:\n"
+        + numbered_fields
+        + "\n\nReturn a JSON array, one entry per article:\n["
+        + json.dumps(example)
+        + ", ...]\n\n"
+        + "Articles:\n" + "\n".join(items)
     )
 
 
@@ -235,16 +262,21 @@ def classify_articles(
     exa_texts: dict[str, str],
     entities: dict[str, list[str]] | None = None,
     gemini_client: genai.Client | None = None,
+    extract_bylines: bool = False,
 ) -> dict[str, dict]:
     """Classify each article using Gemini.
 
     Always asks is_about_ai (genuine AI topic, not a false keyword match)
     and topic_bucket (one of TOPIC_BUCKETS, or None if nothing fits).
     When entities are provided, also asks primarily_about and entities_mentioned.
+    When `extract_bylines` is set, each result dict additionally carries
+    author_name and publication — folding byline extraction into this single
+    Gemini pass instead of a separate call over the same article text.
 
     Returns:
         {url: {"is_about_ai": bool, "primarily_about": str|None,
-               "entities_mentioned": [str], "topic_bucket": str|None}}
+               "entities_mentioned": [str], "topic_bucket": str|None
+               [, "author_name": str|None, "publication": str|None]}}
 
     Runs synchronously. Caller is responsible for thread/timeout wrapping.
     """
@@ -256,19 +288,20 @@ def classify_articles(
 
     entities = entities or {}
     entity_names = list(entities.keys())
+    # Bylines add two short fields per article; give the combined call more room.
+    max_output_tokens = 8192 if extract_bylines else 4096
 
-    result: dict[str, dict] = {}
-
-    for chunk_start in range(0, len(articles), CLASSIFY_CHUNK_SIZE):
-        chunk = articles[chunk_start:chunk_start + CLASSIFY_CHUNK_SIZE]
-        prompt = _build_classification_prompt(chunk, exa_texts, entities)
-
+    def _classify_one_chunk(chunk: list[dict]) -> dict[str, dict]:
+        prompt = _build_classification_prompt(
+            chunk, exa_texts, entities, extract_bylines=extract_bylines
+        )
+        out: dict[str, dict] = {}
         try:
             response = gemini_client.models.generate_content(
                 model=GEMINI_FLASH_MODEL,
                 contents=prompt,
                 config=types.GenerateContentConfig(
-                    max_output_tokens=4096,
+                    max_output_tokens=max_output_tokens,
                     temperature=0.0,
                     response_mime_type="application/json",
                     thinking_config=types.ThinkingConfig(thinking_budget=0),
@@ -290,13 +323,37 @@ def classify_articles(
                     topic_bucket = item.get("topic_bucket")
                     if topic_bucket not in TOPIC_BUCKETS:
                         topic_bucket = None
-                    result[url] = {
+                    entry = {
                         "is_about_ai": is_about_ai,
                         "primarily_about": primarily_about,
                         "entities_mentioned": entities_mentioned,
                         "topic_bucket": topic_bucket,
                     }
+                    if extract_bylines:
+                        author_name = item.get("author_name")
+                        entry["author_name"] = author_name if author_name else None
+                        entry["publication"] = item.get("publication")
+                    out[url] = entry
         except Exception as exc:
             print(f"Entity classification error for chunk (non-fatal): {exc}")
+        return out
+
+    chunks = [
+        articles[i:i + CLASSIFY_CHUNK_SIZE]
+        for i in range(0, len(articles), CLASSIFY_CHUNK_SIZE)
+    ]
+
+    result: dict[str, dict] = {}
+    # The common case (a single chunk) runs inline to avoid pool overhead;
+    # multiple chunks fan out so their Gemini calls overlap.
+    if len(chunks) <= 1:
+        for chunk in chunks:
+            result.update(_classify_one_chunk(chunk))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(chunks), CLASSIFY_MAX_WORKERS)
+        ) as executor:
+            for chunk_result in executor.map(_classify_one_chunk, chunks):
+                result.update(chunk_result)
 
     return result

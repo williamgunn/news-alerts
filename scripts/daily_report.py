@@ -26,7 +26,7 @@ from pathlib import Path
 # Allow importing shared config from project root
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from scripts import news_analytics
-from scripts.news_analytics import CURATED_DOMAIN_RANKS, GEMINI_PRO_MODEL, GEMINI_FLASH_MODEL, GEMINI_LOCATION
+from scripts.news_analytics import CURATED_DOMAIN_RANKS, GEMINI_FLASH_MODEL, GEMINI_LOCATION
 from scripts.postmark import send_email as postmark_send_email
 from scripts.slack_notify import get_webhook_url, post_slack_blocks
 
@@ -948,10 +948,12 @@ def run_report_for_profile(
     else:
         print(f"[{profile_name}] No report webhook configured — skipping Slack notification")
 
+    # Built once and reused for both the email text body and the return value.
+    text_report = format_report(report_date, profile_name, aggregates, narrative, top_stories,
+                                newsletter_articles=newsletter_articles)
+
     if email_recipients:
         print(f"[{profile_name}] Sending email to {len(email_recipients)} recipient(s)...")
-        text_report = format_report(report_date, profile_name, aggregates, narrative, top_stories,
-                                    newsletter_articles=newsletter_articles)
         html_body = _format_daily_report_html(
             report_date, profile_name, aggregates, narrative, top_stories, entity_df,
             volume_spark=volume_spark, tone_spark=tone_spark,
@@ -965,8 +967,7 @@ def run_report_for_profile(
             text_body=text_report,
         )
 
-    return format_report(report_date, profile_name, aggregates, narrative, top_stories,
-                         newsletter_articles=newsletter_articles)
+    return text_report
 
 
 # ---------------------------------------------------------------------------

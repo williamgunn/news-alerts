@@ -7,6 +7,7 @@ Run with: pytest tests/test_article_classifier.py
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -36,6 +37,27 @@ def _make_gemini_mock(json_payloads: list[str]) -> MagicMock:
     client = MagicMock()
     responses = [SimpleNamespace(text=p) for p in json_payloads]
     client.models.generate_content.side_effect = responses
+    return client
+
+
+def _make_counting_gemini_mock(fail_if_contains: str | None = None) -> MagicMock:
+    """Gemini mock that returns a payload sized to the chunk it is called with
+    (by counting the numbered article lines in the prompt). This keeps multi-
+    chunk assertions deterministic even though chunks are classified
+    concurrently, where call order is not guaranteed. When `fail_if_contains`
+    is set, a call whose prompt contains that marker raises — simulating a
+    single failing chunk regardless of which thread runs it."""
+    client = MagicMock()
+
+    def generate(*, model, contents, config):
+        body = contents.split("Articles:\n", 1)[-1]
+        if fail_if_contains is not None and fail_if_contains in body:
+            raise RuntimeError("simulated chunk failure")
+        n = sum(1 for line in body.splitlines() if re.match(r"\d+\. ", line))
+        payload = json.dumps([{"index": i + 1, "is_about_ai": True} for i in range(n)])
+        return SimpleNamespace(text=payload)
+
+    client.models.generate_content.side_effect = generate
     return client
 
 
@@ -102,13 +124,7 @@ def test_batches_at_chunk_size():
         {"url": f"https://example.com/{i}", "title": f"Article {i}"}
         for i in range(60)
     ]
-    payload_chunk1 = json.dumps([
-        {"index": i + 1, "is_about_ai": True} for i in range(30)
-    ])
-    payload_chunk2 = json.dumps([
-        {"index": i + 1, "is_about_ai": True} for i in range(30)
-    ])
-    gemini = _make_gemini_mock([payload_chunk1, payload_chunk2])
+    gemini = _make_counting_gemini_mock()
 
     result = classify_articles(articles, exa_texts={}, gemini_client=gemini)
 
@@ -123,13 +139,7 @@ def test_batches_at_partial_chunk():
         {"url": f"https://example.com/{i}", "title": f"Article {i}"}
         for i in range(45)
     ]
-    payload_chunk1 = json.dumps([
-        {"index": i + 1, "is_about_ai": True} for i in range(30)
-    ])
-    payload_chunk2 = json.dumps([
-        {"index": i + 1, "is_about_ai": True} for i in range(15)
-    ])
-    gemini = _make_gemini_mock([payload_chunk1, payload_chunk2])
+    gemini = _make_counting_gemini_mock()
 
     result = classify_articles(articles, exa_texts={}, gemini_client=gemini)
     assert len(result) == 45
@@ -164,12 +174,9 @@ def test_one_bad_chunk_does_not_break_others():
         {"url": f"https://example.com/{i}", "title": f"Article {i}"}
         for i in range(45)
     ]
-    bad = SimpleNamespace(text="garbage")
-    good = SimpleNamespace(text=json.dumps([
-        {"index": i + 1, "is_about_ai": True} for i in range(15)
-    ]))
-    gemini = MagicMock()
-    gemini.models.generate_content.side_effect = [bad, good]
+    # Fail the first chunk only — "Article 0" appears in no other chunk — so the
+    # assertion holds no matter which thread processes which chunk.
+    gemini = _make_counting_gemini_mock(fail_if_contains="Article 0")
 
     result = classify_articles(articles, exa_texts={}, gemini_client=gemini)
     # First 30 articles lost; last 15 should still be classified

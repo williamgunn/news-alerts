@@ -10,9 +10,9 @@ from google import genai
 from google.genai import types
 
 # Canonical model constants — update here to roll all callers at once.
-GEMINI_PRO_MODEL = "gemini-3.1-pro-preview"
-GEMINI_FLASH_MODEL = "gemini-3-flash-preview"
-# 3.1-pro-preview is only available via the global Vertex AI endpoint.
+GEMINI_NARRATIVE_MODEL = "gemini-3.5-flash"  # narratives (battle report, spike summary)
+GEMINI_FLASH_MODEL = "gemini-3-flash-preview"  # bulk classification / extraction
+# Both models run on the global Vertex AI endpoint.
 GEMINI_LOCATION = "global"
 
 # Allow importing shared config from project root
@@ -43,6 +43,45 @@ def _build_curated_domain_sql():
     )
     rank_expr = f"CASE\n{case_lines}\n            ELSE 9999 END ASC"
     return filter_clause, rank_expr
+
+
+def build_tranco_rank_sql(
+    domain_alias: str, table_ref: str, fallback_levels: int = 2
+) -> tuple[str, str]:
+    """Return (rank_select_expr, join_clauses) that add a `tranco_rank` column
+    to a query whose `domain_alias` table exposes a `domain` column.
+
+    Ranking takes the most-specific match present in Tranco: the exact host
+    first, then the host with its leftmost label(s) progressively stripped.
+    Because Tranco lists *registered* domains, the longest candidate that
+    actually exists in it is the registered domain — so this needs no public-
+    suffix list and handles multi-part TLDs correctly
+    (news.bbc.co.uk -> bbc.co.uk, not co.uk). `fallback_levels` is how many
+    subdomain levels to strip (2 covers essentially all real news hosts);
+    `table_ref` is the fully-qualified Tranco table, e.g. `proj.ds.tranco_top1m`.
+
+    Defined once so the two call sites (the 15-min ingest gate in function/main
+    and the daily-report share-of-voice query below) can't drift.
+    """
+    a = domain_alias
+    aliases = [f"t{i}" for i in range(fallback_levels + 1)]
+    rank_expr = "COALESCE(" + ", ".join(f"{al}.rank" for al in aliases) + ") AS tranco_rank"
+
+    lines = [f"LEFT JOIN `{table_ref}` t0\n          ON t0.domain = {a}.domain"]
+    for i in range(1, fallback_levels + 1):
+        # Strip the leftmost i labels off the host to form the next candidate.
+        strip_re = "^" + r"[^.]+\." * i
+        candidate = rf"REGEXP_REPLACE({a}.domain, r'{strip_re}', '')"
+        # Only consult this fallback when every more-specific candidate missed,
+        # so at most one tN matches and COALESCE returns the most specific.
+        prior_null = " AND ".join(f"t{j}.rank IS NULL" for j in range(i))
+        lines.append(
+            f"LEFT JOIN `{table_ref}` t{i}\n"
+            f"          ON t{i}.domain = {candidate}\n"
+            f"          AND {prior_null}"
+        )
+    joins = "\n        ".join(lines)
+    return rank_expr, joins
 
 
 def get_entity_metrics(bq_client, entity_config, days=1):
@@ -81,6 +120,9 @@ def get_entity_metrics(bq_client, entity_config, days=1):
     domain_filter = build_blocked_url_filter_sql()
     title_filter = build_blocked_title_filter_sql([])
     curated_filter, curated_rank = _build_curated_domain_sql()
+    tranco_rank_expr, tranco_joins = build_tranco_rank_sql(
+        "e", f"{PROJECT_ID}.{DATASET_ID}.tranco_top1m"
+    )
 
     query = f"""
     WITH raw_data AS (
@@ -111,13 +153,9 @@ def get_entity_metrics(bq_client, entity_config, days=1):
     with_ranks AS (
         SELECT 
             e.*,
-            COALESCE(t1.rank, t2.rank) as tranco_rank
+            {tranco_rank_expr}
         FROM exploded e
-        LEFT JOIN `{PROJECT_ID}.{DATASET_ID}.tranco_top1m` t1
-          ON t1.domain = e.domain
-        LEFT JOIN `{PROJECT_ID}.{DATASET_ID}.tranco_top1m` t2
-          ON t2.domain = REGEXP_EXTRACT(e.domain, r'[^.]+\\.[^.]+$')
-          AND t1.rank IS NULL
+        {tranco_joins}
     ),
     entity_metrics AS (
         SELECT
@@ -343,7 +381,7 @@ def generate_battle_narrative(client: genai.Client, df, days=1):
     
     try:
         response = client.models.generate_content(
-            model=GEMINI_PRO_MODEL,
+            model=GEMINI_NARRATIVE_MODEL,
             contents=prompt,
             config=types.GenerateContentConfig(
                 max_output_tokens=2048,
